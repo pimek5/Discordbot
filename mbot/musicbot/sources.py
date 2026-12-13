@@ -1,0 +1,306 @@
+"""YouTube, SoundCloud, and Spotify metadata/audio resolution."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import logging
+import re
+import os
+import shlex
+import shutil
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+from urllib.parse import urlparse
+
+import aiohttp
+import discord
+import yt_dlp
+from imageio_ffmpeg import get_ffmpeg_exe
+from spotipy import Spotify
+from spotipy.oauth2 import SpotifyClientCredentials
+
+from .config import Settings
+from .models import Track
+
+logger = logging.getLogger("DJSona.sources")
+
+FILTERS = {
+    "normal": "",
+    "bassboost": "bass=g=10,dynaudnorm=f=200",
+    "nightcore": "aresample=48000,asetrate=60000",
+    "vaporwave": "aresample=48000,asetrate=38400",
+    "8d": "apulsator=hz=0.08",
+    "treble": "treble=g=5",
+    "vibrato": "vibrato=f=6.5:d=0.5",
+}
+
+
+@dataclass(slots=True)
+class TrackInfo:
+    query: str
+    title: str
+    url: str
+    duration: int | None
+    thumbnail: str | None
+    platform: str
+
+
+def _spotify_entity(value: str) -> tuple[str | None, str | None]:
+    raw = value.strip()
+    match = re.match(r"spotify:(track|playlist|album):([A-Za-z0-9]+)$", raw, re.I)
+    if match:
+        return match.group(1).lower(), match.group(2)
+    parsed = urlparse(raw)
+    parts = [part for part in parsed.path.split("/") if part]
+    if parts and parts[0].startswith("intl-"):
+        parts.pop(0)
+    if parsed.netloc.lower() in {"open.spotify.com", "spotify.com"} and len(parts) >= 2:
+        if parts[0] in {"track", "playlist", "album"}:
+            return parts[0], parts[1]
+    return None, None
+
+
+class SourceResolver:
+    def __init__(self, settings: Settings):
+        self.settings = settings
+        self.spotify: Spotify | None = None
+        if settings.spotify_client_id and settings.spotify_client_secret:
+            try:
+                auth = SpotifyClientCredentials(
+                    client_id=settings.spotify_client_id,
+                    client_secret=settings.spotify_client_secret,
+                )
+                self.spotify = Spotify(auth_manager=auth)
+            except Exception:
+                logger.exception("Spotify API initialization failed")
+        self.cookie_path = self._materialize_cookie_data(settings.cookies_data)
+
+    def close(self) -> None:
+        if self.cookie_path and self.cookie_path.name.startswith("mbot-cookies-"):
+            self.cookie_path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _materialize_cookie_data(value: str | None) -> Path | None:
+        if not value:
+            return None
+        raw = value.strip()
+        try:
+            content = base64.b64decode(raw, validate=True).decode("utf-8")
+        except Exception:
+            content = raw
+        if not content.strip():
+            return None
+        handle = tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-8", prefix="mbot-cookies-", suffix=".txt", delete=False
+        )
+        try:
+            handle.write(content)
+            return Path(handle.name)
+        finally:
+            handle.close()
+
+    def _base_options(self, *, flat: bool, playlist: bool, limit: int) -> dict[str, Any]:
+        options = {
+            "format": "bestaudio[protocol=https]/bestaudio/best",
+            "quiet": True,
+            "no_warnings": True,
+            "noplaylist": not playlist,
+            "extract_flat": "in_playlist" if flat else False,
+            "playlistend": limit,
+            "socket_timeout": 12,
+            "retries": 2,
+            "cachedir": False,
+            "default_search": "ytsearch1",
+            "skip_download": True,
+        }
+        if shutil.which("node"):
+            options["js_runtimes"] = {"deno": {}, "node": {}}
+        if os.getenv("YTDL_USE_COOKIES", "").lower() not in ("1", "true"):
+            return options
+        cookie_value = self.settings.cookies_file
+        cookie_path = Path(cookie_value) if cookie_value else Path(__file__).resolve().parents[1] / "cookies.txt"
+        if not cookie_path.is_absolute():
+            cookie_path = Path(__file__).resolve().parents[1] / cookie_path
+        if self.cookie_path:
+            options["cookiefile"] = str(self.cookie_path)
+        elif cookie_path.is_file() and cookie_path.stat().st_size:
+            options["cookiefile"] = str(cookie_path)
+        browser = self.settings.cookies_from_browser
+        if browser:
+            browser_name, separator, profile = browser.partition(":")
+            profile = profile or self.settings.cookies_profile
+            options["cookiesfrombrowser"] = (browser_name, profile) if separator or profile else (browser_name,)
+        return options
+
+    @staticmethod
+    def _run_extract(query: str, options: dict[str, Any]) -> dict[str, Any]:
+        # yt-dlp writes its cookie jar on close. Keep mounted files read-only.
+        with tempfile.TemporaryDirectory(prefix="sona-") as directory:
+            if options.get("cookiefile"):
+                copy = shutil.copyfile(options["cookiefile"], Path(directory) / "cookies.txt")
+                options = {**options, "cookiefile": str(copy)}
+            with yt_dlp.YoutubeDL(options) as downloader:
+                return downloader.extract_info(query, download=False) or {}
+
+    async def resolve(self, raw_query: str, *, playlist: bool = False, limit: int = 50) -> list[TrackInfo]:
+        query = raw_query.strip().strip("<>")
+        if not query:
+            raise ValueError("Podaj tytuł lub link.")
+        if "://" in query:
+            parsed = urlparse(query)
+            host = parsed.hostname or ""
+            allowed = ("youtube.com", "youtu.be", "soundcloud.com", "spotify.com", "spotify.link", "spotify.app.link")
+            if parsed.scheme not in ("http", "https") or not any(host == h or host.endswith("." + h) for h in allowed):
+                raise ValueError("Obsługuję YouTube, SoundCloud i Spotify.")
+        spotify_tracks = await self._resolve_spotify(query)
+        if spotify_tracks is not None:
+            return [
+                TrackInfo(query=item[1], title=item[0], url=item[1], duration=None,
+                          thumbnail=None, platform="Spotify → YouTube")
+                for item in spotify_tracks[:limit]
+            ]
+        if query.lower().startswith(("sc:", "soundcloud:")):
+            query = "scsearch1:" + query.split(":", 1)[1].strip()
+        elif query.lower().startswith(("yt:", "youtube:")):
+            query = "ytsearch1:" + query.split(":", 1)[1].strip()
+
+        if not re.match(r"^(?:https?://|(?:yt|sc)search[15]:)", query, re.I):
+            query = "ytsearch1:" + query
+        options = self._base_options(flat=True, playlist=playlist, limit=limit)
+        data = await asyncio.to_thread(self._run_extract, query, options)
+        entries = data.get("entries")
+        if entries is not None:
+            results: list[TrackInfo] = []
+            for entry in entries:
+                if not entry:
+                    continue
+                item_url = entry.get("webpage_url") or entry.get("url") or ""
+                if item_url and not item_url.startswith(("http://", "https://", "ytsearch", "scsearch")):
+                    item_url = f"https://www.youtube.com/watch?v={item_url}"
+                results.append(self._to_info(entry, item_url or query))
+                if len(results) >= limit:
+                    break
+            return results
+        return [self._to_info(data, data.get("webpage_url") or query)] if data else []
+
+    @staticmethod
+    def _to_info(data: dict[str, Any], query: str) -> TrackInfo:
+        extractor = str(data.get("ie_key") or data.get("extractor_key") or data.get("extractor") or "YouTube").lower()
+        platform = "SoundCloud" if "soundcloud" in extractor else "YouTube"
+        return TrackInfo(
+            query=query,
+            title=data.get("title") or "Unknown track",
+            url=data.get("webpage_url") or data.get("original_url") or query,
+            duration=int(data["duration"]) if data.get("duration") is not None else None,
+            thumbnail=data.get("thumbnail"),
+            platform=platform,
+        )
+
+    async def _resolve_spotify(self, query: str) -> list[tuple[str, str]] | None:
+        entity_type, entity_id = _spotify_entity(query)
+        if not entity_type and urlparse(query).hostname in {"spotify.link", "spotify.app.link"}:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.get(query, allow_redirects=True) as response:
+                    query = str(response.url)
+            entity_type, entity_id = _spotify_entity(query)
+        if not entity_type or not entity_id:
+            return None
+        if entity_type == "track":
+            if self.spotify:
+                try:
+                    track = await asyncio.to_thread(self.spotify.track, entity_id)
+                    artists = " ".join(item["name"] for item in track.get("artists", []))
+                    name = track.get("name") or entity_id
+                    return [(f"{artists} - {name}".strip(" -"), f"ytsearch1:{artists} {name}".strip())]
+                except Exception:
+                    logger.exception("Spotify track API failed; using public metadata")
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
+                async with session.get(
+                    "https://open.spotify.com/oembed",
+                    params={"url": f"https://open.spotify.com/track/{entity_id}"},
+                ) as response:
+                    response.raise_for_status()
+                    metadata = await response.json()
+            title = (metadata.get("title") or "").strip()
+            artist = (metadata.get("author_name") or "").strip()
+            if not title:
+                raise ValueError("Spotify did not return track metadata")
+            return [(f"{artist} - {title}".strip(" -"), f"ytsearch1:{artist} {title}".strip())]
+        if not self.spotify:
+            raise ValueError("Spotify playlists and albums require SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET")
+        if entity_type == "playlist":
+            metadata = await asyncio.to_thread(self.spotify.playlist, entity_id)
+            collection_name = metadata.get("name") or "Spotify Playlist"
+            items = await asyncio.to_thread(self.spotify.playlist_items, entity_id, limit=50)
+        else:
+            metadata = await asyncio.to_thread(self.spotify.album, entity_id)
+            collection_name = metadata.get("name") or "Spotify Album"
+            items = await asyncio.to_thread(self.spotify.album_tracks, entity_id, limit=50)
+        tracks = []
+        for item in items.get("items", []):
+            track = item.get("track") or item
+            artists = " ".join(artist["name"] for artist in track.get("artists", []))
+            if track.get("name"):
+                title = f"{artists} - {track['name']}".strip(" -")
+                tracks.append((title, f"ytsearch1:{title}"))
+        if not tracks:
+            raise ValueError(f"{collection_name} is empty or unavailable")
+        return tracks
+
+    async def prepare(self, track: Track, volume: float, audio_filter: str = "normal") -> discord.AudioSource:
+        executable = os.getenv("FFMPEG_PATH") or shutil.which("ffmpeg") or await asyncio.to_thread(get_ffmpeg_exe)
+        if track.platform == "Test":
+            pcm = discord.FFmpegPCMAudio(
+                "sine=frequency=660:duration=4", executable=executable,
+                before_options="-nostdin -f lavfi", options="-vn -loglevel error",
+            )
+            return AudioStream(pcm, volume=0.6)
+
+        options = self._base_options(flat=False, playlist=False, limit=1)
+        data = await asyncio.to_thread(self._run_extract, track.query, options)
+        if "entries" in data:
+            data = next((entry for entry in data["entries"] if entry), {})
+        url = data.get("url", "")
+        if not url.startswith(("https://", "http://")):
+            raise ValueError("Brak strumienia audio.")
+        track.title = data.get("title") or track.title
+        track.url = data.get("webpage_url") or track.url
+        track.thumbnail = data.get("thumbnail") or track.thumbnail
+        if data.get("duration") is not None:
+            track.duration = int(data["duration"])
+
+        before = ("-nostdin -loglevel error -rw_timeout 15000000 "
+                  "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5")
+        headers = data.get("http_headers") or {}
+        for header, flag in (("User-Agent", "-user_agent"), ("Referer", "-referer")):
+            if headers.get(header):
+                before += f" {flag} {shlex.quote(headers[header])}"
+        effect = FILTERS.get(audio_filter)
+        pcm = discord.FFmpegPCMAudio(
+            url, executable=executable, before_options=before,
+            options="-vn" + (f" -af {effect}" if effect else ""),
+        )
+        return AudioStream(pcm, volume=volume)
+
+
+class AudioStream(discord.PCMVolumeTransformer):
+    frames = 0
+
+    def cleanup(self):
+        pipe = getattr(self.original, "_stdout", None)
+        try:
+            super().cleanup()
+        finally:
+            if pipe:
+                pipe.close()
+
+    def read(self) -> bytes:
+        frame = super().read()
+        if frame:
+            self.frames += 1
+        elif not self.frames or getattr(self.original, "_current_error", None):
+            raise RuntimeError("FFmpeg nie odczytał strumienia audio.")
+        return frame

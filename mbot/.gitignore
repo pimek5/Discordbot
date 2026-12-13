@@ -1,30 +1,13 @@
-# Environment variables
 .env
-# cookies.txt allowed for deployment (contains authentication only, no secrets)
-
-# Python
+.runtime_cookies.txt
+cookies.txt
+music_stats.db
+music_stats.db-shm
+music_stats.db-wal
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-
-# Virtual environments
-venv/
-ENV/
-env/
-
-# Downloaded music files
-*.mp3
-*.webm
-*.m4a
-*.opus
-
-# Logs
 *.log
-
-# IDE
-.vscode/
-.idea/
-*.swp
-*.swo
+.venv/
+venv/
+data/
+.cache

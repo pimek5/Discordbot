@@ -1,1 +1,1 @@
-worker: python mbot.py
+worker: python run.py
