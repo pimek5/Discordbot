@@ -9,6 +9,10 @@ Bot nadaje muzykę na kanale głosowym Discorda jako DJ Sona. Nie korzysta z mik
 3. Uruchom `/play url:Beethoven Moonlight Sonata` lub podaj link. Prefiks `sc:` wyszukuje na SoundCloud. Spotify dostarcza metadane do wyszukiwania na YouTube. Albumy i playlisty Spotify wymagają konfiguracji API. Limit wynosi 50 utworów na żądanie.
 4. Użyj przycisków lub `/pause`, `/resume`, `/skip`, `/stop` i `/leave`. Pełną listę pokazuje `/help`. Po 3 minutach bezczynności bot opuszcza kanał, chyba że włączono `/247`.
 
+Po teście bot podaje liczbę ramek, szczyt sygnału, liczbę wysłanych pakietów UDP, błędy i stan DAVE. Wysłanie pakietu przez host nie gwarantuje jego odbioru.
+
+Nagrania są pobierane tymczasowo przed odtwarzaniem (limit 128 MiB i 80 sekund przygotowania). Transmisje na żywo korzystają ze strumienia. Przy niedostępnym nagraniu wyszukanym po tytule lub przez Spotify bot może wybrać inną wersję z SoundCloud. Bezpośrednie linki do YouTube pozostają przypisane do wskazanego nagrania.
+
 ## Windows
 
 Z katalogu głównego projektu, po uzupełnieniu BOT_TOKEN w mbot/.env według .env.example, uruchom jedną instancję.

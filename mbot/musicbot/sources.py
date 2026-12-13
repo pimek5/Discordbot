@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import audioop
 import base64
 import logging
 import re
@@ -10,7 +11,8 @@ import os
 import shlex
 import shutil
 import tempfile
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
@@ -46,6 +48,7 @@ class TrackInfo:
     duration: int | None
     thumbnail: str | None
     platform: str
+    fallback_search: str | None = None
 
 
 def _spotify_entity(value: str) -> tuple[str | None, str | None]:
@@ -61,6 +64,19 @@ def _spotify_entity(value: str) -> tuple[str | None, str | None]:
         if parts[0] in {"track", "playlist", "album"}:
             return parts[0], parts[1]
     return None, None
+
+
+class MediaLog:
+    """Report source failures without logging signed media URLs."""
+    def debug(self, message):
+        pass
+
+    def warning(self, message):
+        if "403" in message:
+            logger.warning("Media provider returned HTTP 403")
+
+    def error(self, message):
+        logger.warning("Media extraction failed (HTTP 403=%s)", "403" in message)
 
 
 class SourceResolver:
@@ -111,6 +127,7 @@ class SourceResolver:
             "extract_flat": "in_playlist" if flat else False,
             "playlistend": limit,
             "socket_timeout": 12,
+            "logger": MediaLog(),
             "retries": 2,
             "cachedir": False,
             "default_search": "ytsearch1",
@@ -143,7 +160,7 @@ class SourceResolver:
                 copy = shutil.copyfile(options["cookiefile"], Path(directory) / "cookies.txt")
                 options = {**options, "cookiefile": str(copy)}
             with yt_dlp.YoutubeDL(options) as downloader:
-                return downloader.extract_info(query, download=False) or {}
+                return downloader.extract_info(query, download=not options["skip_download"]) or {}
 
     async def resolve(self, raw_query: str, *, playlist: bool = False, limit: int = 50) -> list[TrackInfo]:
         query = raw_query.strip().strip("<>")
@@ -159,9 +176,10 @@ class SourceResolver:
         if spotify_tracks is not None:
             return [
                 TrackInfo(query=item[1], title=item[0], url=item[1], duration=None,
-                          thumbnail=None, platform="Spotify → YouTube")
+                          thumbnail=None, platform="Spotify → YouTube", fallback_search=item[0])
                 for item in spotify_tracks[:limit]
             ]
+        search = query if "://" not in query and ":" not in query else None
         if query.lower().startswith(("sc:", "soundcloud:")):
             query = "scsearch1:" + query.split(":", 1)[1].strip()
         elif query.lower().startswith(("yt:", "youtube:")):
@@ -170,7 +188,12 @@ class SourceResolver:
         if not re.match(r"^(?:https?://|(?:yt|sc)search[15]:)", query, re.I):
             query = "ytsearch1:" + query
         options = self._base_options(flat=True, playlist=playlist, limit=limit)
-        data = await asyncio.to_thread(self._run_extract, query, options)
+        try:
+            data = await asyncio.to_thread(self._run_extract, query, options)
+        except yt_dlp.utils.DownloadError:
+            if not search:
+                raise
+            return await self.resolve("sc:" + search, limit=1)
         entries = data.get("entries")
         if entries is not None:
             results: list[TrackInfo] = []
@@ -180,7 +203,7 @@ class SourceResolver:
                 item_url = entry.get("webpage_url") or entry.get("url") or ""
                 if item_url and not item_url.startswith(("http://", "https://", "ytsearch", "scsearch")):
                     item_url = f"https://www.youtube.com/watch?v={item_url}"
-                results.append(self._to_info(entry, item_url or query))
+                results.append(replace(self._to_info(entry, item_url or query), fallback_search=search))
                 if len(results) >= limit:
                     break
             return results
@@ -259,13 +282,73 @@ class SourceResolver:
             )
             return AudioStream(pcm, volume=0.6)
 
-        options = self._base_options(flat=False, playlist=False, limit=1)
-        data = await asyncio.to_thread(self._run_extract, track.query, options)
-        if "entries" in data:
-            data = next((entry for entry in data["entries"] if entry), {})
-        url = data.get("url", "")
-        if not url.startswith(("https://", "http://")):
-            raise ValueError("Brak strumienia audio.")
+        cancelled = threading.Event()
+        try:
+            try:
+                return await asyncio.to_thread(
+                    self._prepare_music, track, volume, audio_filter, executable, cancelled
+                )
+            except (yt_dlp.utils.DownloadError, ValueError, RuntimeError):
+                if not track.fallback_search:
+                    raise
+                logger.warning("Primary audio unavailable, trying SoundCloud search")
+                results = await self.resolve("sc:" + track.fallback_search, limit=1)
+                if not results:
+                    raise
+                info = results[0]
+                track.query, track.title, track.url = info.query, info.title, info.url
+                track.platform = "SoundCloud (zapasowe źródło)"
+                track.duration, track.thumbnail = info.duration, info.thumbnail
+                track.fallback_search = None
+                return await asyncio.to_thread(
+                    self._prepare_music, track, volume, audio_filter, executable, cancelled
+                )
+        finally:
+            cancelled.set()
+
+    def _prepare_music(self, track, volume, audio_filter, executable, cancelled):
+        directory = tempfile.TemporaryDirectory(prefix="sona-audio-", ignore_cleanup_errors=True)
+        try:
+            def progress(status):
+                if cancelled.is_set() or status.get("downloaded_bytes", 0) > 128 * 1024**2:
+                    raise yt_dlp.utils.DownloadCancelled()
+
+            options = self._base_options(flat=False, playlist=False, limit=1)
+            options.update(
+                check_formats=True, skip_download=False, noprogress=True,
+                outtmpl=str(Path(directory.name) / "audio.%(ext)s"),
+                progress_hooks=[progress], max_filesize=128 * 1024**2,
+                match_filter=lambda info, **kw: "live" if info.get("is_live") else None,
+            )
+            data = self._run_extract(track.query, options)
+            if "entries" in data:
+                data = next((entry for entry in data["entries"] if entry), {})
+            if cancelled.is_set():
+                raise yt_dlp.utils.DownloadCancelled()
+            if data.get("is_live"):
+                live_options = self._base_options(flat=False, playlist=False, limit=1)
+                data = self._run_extract(data.get("webpage_url") or track.query, live_options)
+                url = data.get("url", "")
+                if not url.startswith(("https://", "http://")):
+                    raise ValueError("Brak strumienia live.")
+            else:
+                downloads = data.get("requested_downloads") or [data]
+                path = Path(downloads[0].get("filepath") or "")
+                if not path.is_file() or not path.stat().st_size:
+                    raise ValueError("Nie pobrano nagrania.")
+                url = str(path)
+            stream = self._open_music(track, data, url, executable, audio_filter, volume)
+            stream.directory = directory
+            if cancelled.is_set():
+                stream.cleanup()
+                raise yt_dlp.utils.DownloadCancelled()
+            return stream
+        except BaseException:
+            directory.cleanup()
+            raise
+
+    @staticmethod
+    def _open_music(track, data, url, executable, audio_filter, volume):
         track.title = data.get("title") or track.title
         track.url = data.get("webpage_url") or track.url
         track.thumbnail = data.get("thumbnail") or track.thumbnail
@@ -280,14 +363,32 @@ class SourceResolver:
                 before += f" {flag} {shlex.quote(headers[header])}"
         effect = FILTERS.get(audio_filter)
         pcm = discord.FFmpegPCMAudio(
-            url, executable=executable, before_options=before,
+            url, executable=executable,
+            before_options=before if data.get("is_live") else "-nostdin -loglevel error",
             options="-vn" + (f" -af {effect}" if effect else ""),
         )
-        return AudioStream(pcm, volume=volume)
+        stream = AudioStream(pcm, volume=volume)
+        try:
+            # Trim only digital silence in recorded files. Never block waiting on live audio.
+            for _ in range(1 if data.get("is_live") else 1500):
+                stream.first = pcm.read()
+                if not stream.first or audioop.max(stream.first, 2):
+                    break
+            if not stream.first:
+                raise RuntimeError("Brak ramek audio.")
+            if not data.get("is_live") and not audioop.max(stream.first, 2):
+                raise RuntimeError("Nagranie zawiera wyłącznie ciszę na początku.")
+            return stream
+        except BaseException:
+            stream.cleanup()
+            raise
 
 
 class AudioStream(discord.PCMVolumeTransformer):
     frames = 0
+    peak = 0
+    first = None
+    directory = None
 
     def cleanup(self):
         pipe = getattr(self.original, "_stdout", None)
@@ -296,11 +397,21 @@ class AudioStream(discord.PCMVolumeTransformer):
         finally:
             if pipe:
                 pipe.close()
+            if self.directory:
+                self.directory.cleanup()
+                self.directory = None
 
     def read(self) -> bytes:
-        frame = super().read()
+        if self.first is not None:
+            frame = audioop.mul(self.first, 2, self.volume)
+            self.first = None
+        else:
+            frame = super().read()
         if frame:
             self.frames += 1
+            self.peak = max(self.peak, audioop.max(frame, 2))
+            if self.frames == 50:
+                logger.info("PCM frames=50 peak=%s volume=%.2f", self.peak, self.volume)
         elif not self.frames or getattr(self.original, "_current_error", None):
             raise RuntimeError("FFmpeg nie odczytał strumienia audio.")
         return frame

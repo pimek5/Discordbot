@@ -88,7 +88,11 @@ class MusicCog(commands.Cog):
                 player.stop()
 
     async def cog_app_command_error(self, interaction, error):
-        logger.error("Command failed: %s", type(error).__name__)
+        cause = getattr(error, "original", error)
+        if isinstance(cause, discord.HTTPException) and cause.code in (10062, 40060):
+            logger.warning("Interaction unavailable (%s). Check for another bot instance.", cause.code)
+            return
+        logger.error("Command failed: %s", type(cause).__name__)
         send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
         await send("Nie udało się wykonać komendy. Sprawdź uprawnienia.", ephemeral=True)
 
@@ -159,6 +163,7 @@ class MusicCog(commands.Cog):
             duration=info.duration,
             thumbnail=info.thumbnail,
             platform=info.platform,
+            fallback_search=info.fallback_search,
         )
 
     async def _send_text(self, guild: discord.Guild, content: str) -> None:
@@ -252,6 +257,9 @@ class MusicCog(commands.Cog):
             if not infos:
                 await interaction.followup.send("Brak wyników.")
                 return
+            if player.queue.volume == 0:
+                await interaction.followup.send("Głośność wynosi 0%. Ustaw np. /volume 50.", ephemeral=True)
+                return
             player.queue.text_channel_id = interaction.channel_id
             player.queue.tracks.extend(self._track(info, interaction.user) for info in infos)
             player.start()
@@ -338,7 +346,18 @@ class MusicCog(commands.Cog):
         player.queue.text_channel_id = interaction.channel_id
         player.queue.tracks.append(self._track(TrackInfo("", "Test DJ Sona", "", 4, None, "Test"), interaction.user))
         player.start()
-        await interaction.followup.send("Nadaję czterosekundowy sygnał testowy.", ephemeral=True)
+        task = player.task
+        if not task:
+            await interaction.followup.send("Połączenie głosowe zostało przerwane.", ephemeral=True)
+            return
+        await interaction.followup.send("Testuję dźwięk przez 4 sekundy.", ephemeral=True)
+        try:
+            report = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            if not task.cancelled():
+                raise
+            report = "Test przerwany."
+        await interaction.followup.send(report or "Test zakończony.", ephemeral=True)
 
     @app_commands.command(name="nowplaying", description="Show the current track")
     async def nowplaying(self, interaction: discord.Interaction) -> None:

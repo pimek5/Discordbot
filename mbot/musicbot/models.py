@@ -18,6 +18,7 @@ class Track:
     duration: int | None = None
     thumbnail: str | None = None
     platform: str = "YouTube"
+    fallback_search: str | None = None
     source: Any = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 
@@ -40,6 +41,7 @@ class Track:
             duration=self.duration,
             thumbnail=self.thumbnail,
             platform=self.platform,
+            fallback_search=self.fallback_search,
         )
 
 

@@ -2,14 +2,15 @@ import asyncio
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 import discord
 
 from musicbot.config import Settings
 from musicbot.models import GuildQueue, Track
 from musicbot.sources import SourceResolver
-from musicbot.voice import Player
+from musicbot.voice import Player, SonaVoice, VoiceTransport
+from musicbot.sources import TrackInfo
 
 
 def song(title):
@@ -87,6 +88,38 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.queue.current.title, "B")
         self.voice.play.assert_called_once()
 
+    async def test_dave_waits_for_ready(self):
+        state = SimpleNamespace(dave_protocol_version=1, can_encrypt=False)
+        voice = SimpleNamespace(_connection=state, is_connected=lambda: True)
+        task = asyncio.create_task(SonaVoice.wait_for_audio(voice))
+        await asyncio.sleep(0)
+        self.assertFalse(task.done())
+        state.can_encrypt = True
+        await asyncio.wait_for(task, 1)
+
+    async def test_counts_only_successful_udp_writes(self):
+        state = object.__new__(VoiceTransport)
+        state.socket = Mock()
+        state.send_packet(b"frame")
+        state.socket.sendall.side_effect = OSError()
+        with self.assertRaises(OSError):
+            state.send_packet(b"frame")
+        self.assertEqual((state.sent, state.dropped), (1, 1))
+
+    async def test_unavailable_search_falls_back_but_explicit_url_does_not(self):
+        resolver = SourceResolver(Settings("", Path("."), None, None, None, None, None, None, "INFO"))
+        result = TrackInfo("sc_url", "song", "sc_url", 20, None, "SoundCloud")
+        track = song("song")
+        with patch.object(resolver, "_prepare_music", side_effect=[ValueError(), ValueError(), "ok"]), \
+                patch.object(resolver, "resolve", AsyncMock(return_value=[result])) as search:
+            with self.assertRaises(ValueError):
+                await resolver.prepare(track, 0.5)
+            search.assert_not_called()
+            track.fallback_search = "song"
+            self.assertEqual(await resolver.prepare(track, 0.5), "ok")
+            search.assert_awaited_once_with("sc:song", limit=1)
+            self.assertEqual(track.url, "sc_url")
+
     async def test_diagnostic_uses_real_ffmpeg_and_opus(self):
         resolver = SourceResolver(Settings("", Path("."), None, None, None, None, None, None, "INFO"))
         track = song("test")
@@ -107,3 +140,4 @@ class PlayerTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(encoder.encode(frame, 960))
             frames += 1
         self.assertEqual(frames, 200)
+        self.assertGreater(source.peak, 500)

@@ -7,10 +7,41 @@ import logging
 from dataclasses import replace
 
 import discord
+from discord.voice_state import VoiceConnectionState
 
 from .models import GuildQueue, Track
 
 log = logging.getLogger("DJ Sona.voice")
+
+
+class VoiceTransport(VoiceConnectionState):
+    """Count local UDP writes before discord.py handles socket errors."""
+
+    sent = 0
+    dropped = 0
+
+    def send_packet(self, packet: bytes) -> None:
+        try:
+            super().send_packet(packet)
+        except OSError:
+            self.dropped += 1
+            raise
+        self.sent += 1
+
+
+class SonaVoice(discord.VoiceClient):
+    def create_connection_state(self):
+        return VoiceTransport(self)
+
+    async def wait_for_audio(self):
+        state = self._connection
+        for _ in range(80):
+            if not self.is_connected():
+                raise RuntimeError("Voice disconnected")
+            if not state.dave_protocol_version or state.can_encrypt:
+                return
+            await asyncio.sleep(0.1)
+        raise TimeoutError("DAVE")
 
 
 class Player:
@@ -36,7 +67,7 @@ class Player:
             if voice and voice.channel != channel:
                 raise ValueError("Dołącz do kanału, na którym jest DJ Sona.")
             if not voice:
-                voice = await channel.connect(timeout=30, reconnect=True, self_deaf=True)
+                voice = await channel.connect(cls=SonaVoice, timeout=30, reconnect=True, self_deaf=True)
             self.schedule_idle()
             return voice
 
@@ -92,7 +123,8 @@ class Player:
         queue = self.queue
         diagnostic = track.platform == "Test"
         try:
-            source = await self.resolver.prepare(track, queue.volume, queue.audio_filter)
+            async with asyncio.timeout(80):
+                source = await self.resolver.prepare(track, queue.volume, queue.audio_filter)
             track.source = source
             loop = asyncio.get_running_loop()
             done = loop.create_future()
@@ -102,10 +134,16 @@ class Player:
                     done.set_result(error)
 
             try:
+                if isinstance(voice, SonaVoice):
+                    await voice.wait_for_audio()
+                    state = voice._connection
+                    sent, dropped = state.sent, state.dropped
+                    log.info("Audio start source=%s volume=%.2f dave=%s ready=%s",
+                             track.platform, source.volume, state.dave_protocol_version, state.can_encrypt)
                 if not diagnostic:
                     source.volume = queue.volume
                 voice.play(source, after=lambda error: loop.call_soon_threadsafe(finish, error))
-            except Exception:
+            except BaseException:
                 source.cleanup()
                 raise
 
@@ -117,8 +155,19 @@ class Player:
                     log.exception("Failed to record or announce playback")
 
             error = await done
+            if isinstance(voice, SonaVoice):
+                writes = state.sent - sent
+                failures = state.dropped - dropped
+                log.info("Audio end frames=%s peak=%s udp_sent=%s udp_errors=%s dave=%s ready=%s",
+                         source.frames, source.peak, writes, failures,
+                         state.dave_protocol_version, state.can_encrypt)
             if error:
                 raise error
+            if diagnostic and isinstance(voice, SonaVoice):
+                encryption = "gotowe" if state.can_encrypt else "nieaktywne"
+                return (f"Test • ramki audio {source.frames} • szczyt {source.peak}/32768 • "
+                        f"wysłane UDP {writes} • błędy UDP {failures} • DAVE {encryption}. "
+                        "Licznik UDP potwierdza wysłanie z hosta. Odbiór wymaga odsłuchu.")
             if diagnostic or not voice.is_connected():
                 return
             if queue.loop_mode == "track":
@@ -135,12 +184,20 @@ class Player:
                         queue.tracks.append(replace(
                             track.unloaded_copy(), title=info.title, url=info.url,
                             query=info.query, duration=info.duration,
-                            thumbnail=info.thumbnail, platform=info.platform,
+                            thumbnail=info.thumbnail, platform=info.platform, fallback_search=None,
                         ))
                         break
         except Exception as exc:
-            log.warning("Playback failed guild=%s error=%s", self.guild.id, type(exc).__name__)
-            await self.notify(self.guild, f"Nie udało się odtworzyć **{track.title[:120]}**. Sprawdź źródło lub użyj /testaudio.")
+            log.warning("Playback failed platform=%s error=%s", track.platform, type(exc).__name__)
+            if isinstance(exc, TimeoutError) and str(exc) == "DAVE":
+                message = "Brak gotowości szyfrowania DAVE. Użyj /leave i ponownie /testaudio."
+            elif diagnostic:
+                message = f"Test nie powiódł się ({type(exc).__name__})."
+            else:
+                message = f"Nie udało się odtworzyć **{track.title[:120]}**. Sprawdź źródło lub użyj /testaudio."
+            if diagnostic:
+                return message
+            await self.notify(self.guild, message)
         finally:
             if self.task is asyncio.current_task():
                 self.task = None
