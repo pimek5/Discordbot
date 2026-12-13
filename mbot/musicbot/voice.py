@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 from dataclasses import replace
+from collections import deque
 
 import discord
 from discord.voice_state import ConnectionFlowState, VoiceConnectionState
@@ -73,6 +74,7 @@ class Player:
         self.connection_lock = asyncio.Lock()
         self.requests = asyncio.Lock()
         self.generation = 0
+        self.recent: deque[Track] = deque(maxlen=51)
         self.task: asyncio.Task | None = None
         self.idle: asyncio.TimerHandle | None = None
 
@@ -83,7 +85,7 @@ class Player:
                 await voice.disconnect(force=True)
                 voice = None
             if voice and voice.channel != channel:
-                raise ValueError("Dołącz do kanału, na którym jest DJ Sona.")
+                raise ValueError("Join the same voice channel as DJ Sona.")
             if not voice:
                 voice = await channel.connect(cls=SonaVoice, timeout=30, reconnect=True, self_deaf=True)
             self.schedule_idle()
@@ -130,7 +132,16 @@ class Player:
         self.start()
         return True
 
+    def previous(self):
+        if not self.task or not self.queue.current or len(self.recent) < 2:
+            return False
+        current = self.recent.pop()
+        previous = self.recent.pop()
+        self.queue.tracks[:0] = [previous, current]
+        return self.skip()
+
     def stop(self):
+        self.recent.clear()
         self.generation += 1
         self.queue.tracks.clear()
         self.queue.loop_mode = "off"
@@ -166,6 +177,7 @@ class Player:
                 raise
 
             if not diagnostic:
+                self.recent.append(track.unloaded_copy())
                 try:
                     self.database.add_history(self.guild.id, track)
                     await self.announce(self.guild, track)
@@ -182,10 +194,10 @@ class Player:
             if error:
                 raise error
             if diagnostic and isinstance(voice, SonaVoice):
-                encryption = "gotowe" if state.can_encrypt else "nieaktywne"
-                return (f"Test • ramki audio {source.frames} • szczyt {source.peak}/32768 • "
-                        f"wysłane UDP {writes} • błędy UDP {failures} • DAVE {encryption}. "
-                        "Licznik UDP potwierdza wysłanie z hosta. Odbiór wymaga odsłuchu.")
+                encryption = "ready" if state.can_encrypt else "inactive"
+                return (f"Test • audio frames {source.frames} • peak {source.peak}/32768 • "
+                        f"UDP packets sent {writes} • UDP errors {failures} • DAVE {encryption}. "
+                        "Check that you heard the tone. The packet count only confirms transmission.")
             if diagnostic or not voice.is_connected():
                 return
             if queue.loop_mode == "track":
@@ -208,11 +220,11 @@ class Player:
         except Exception as exc:
             log.warning("Playback failed platform=%s error=%s", track.platform, type(exc).__name__)
             if isinstance(exc, TimeoutError) and str(exc) == "DAVE":
-                message = "Brak gotowości szyfrowania DAVE. Użyj /leave i ponownie /testaudio."
+                message = "DAVE encryption is not ready. Use /leave and run /testaudio again."
             elif diagnostic:
-                message = f"Test nie powiódł się ({type(exc).__name__})."
+                message = f"Audio test failed ({type(exc).__name__})."
             else:
-                message = f"Nie udało się odtworzyć **{track.title[:120]}**. Sprawdź źródło lub użyj /testaudio."
+                message = f"Could not play **{track.title[:120]}**. Check the source or run /testaudio."
             if diagnostic:
                 return message
             await self.notify(self.guild, message)

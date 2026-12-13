@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import logging
 import random
-from datetime import datetime, timezone
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
 from .models import GuildQueue, Track
+from .panel import PlayerControls
 from .queue import QueueStore
 from .sources import FILTERS, SourceResolver, TrackInfo
 from .voice import Player
@@ -27,42 +27,6 @@ COMMAND_NAMES = (
 )
 
 
-class PlayerControls(discord.ui.View):
-    def __init__(self, cog: "MusicCog", guild_id: int):
-        super().__init__(timeout=900)
-        self.cog = cog
-        self.guild_id = guild_id
-
-    async def interaction_check(self, interaction):
-        if not await self.cog._guard(interaction):
-            return False
-        return bool(await self.cog._require_current_voice(interaction))
-
-    @discord.ui.button(label="Pause / Resume", emoji="⏯️", style=discord.ButtonStyle.secondary)
-    async def toggle(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        voice = interaction.guild.voice_client if interaction.guild else None
-        if not voice:
-            await interaction.response.send_message("Bot is not connected to voice.", ephemeral=True)
-        elif voice.is_paused():
-            voice.resume()
-            await interaction.response.send_message("Resumed.", ephemeral=True)
-        elif voice.is_playing():
-            voice.pause()
-            await interaction.response.send_message("Paused.", ephemeral=True)
-        else:
-            await interaction.response.send_message("Nothing is playing.", ephemeral=True)
-
-    @discord.ui.button(label="Skip", emoji="⏭️", style=discord.ButtonStyle.primary)
-    async def skip(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        skipped = self.cog.player(interaction.guild).skip()
-        await interaction.response.send_message("Pominięto." if skipped else "Nic nie gra.", ephemeral=True)
-
-    @discord.ui.button(label="Stop", emoji="⏹️", style=discord.ButtonStyle.danger)
-    async def stop(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        self.cog.player(interaction.guild).stop()
-        await interaction.response.send_message("Zatrzymano i wyczyszczono kolejkę.", ephemeral=True)
-
-
 class MusicCog(commands.Cog):
     def __init__(self, bot: commands.Bot):
         self.bot = bot
@@ -71,6 +35,19 @@ class MusicCog(commands.Cog):
         self.resolver = SourceResolver(self.settings)
         self.queues = QueueStore()
         self.players: dict[int, Player] = {}
+        self.panels: set[PlayerControls] = set()
+        self.pending_searches: dict[int, object] = {}
+
+    def set_volume(self, guild_id, percent):
+        percent = min(100, max(0, percent))
+        queue = self.queue_for(guild_id)
+        self.database.set_setting(guild_id, "default_volume", percent)
+        queue.volume = percent / 100
+        if queue.current and queue.current.source:
+            queue.current.source.volume = queue.volume
+
+    async def refresh_panels(self, guild_id):
+        await asyncio.gather(*(panel.refresh() for panel in self.panels if panel.player.guild.id == guild_id))
 
     def player(self, guild):
         if guild.id not in self.players:
@@ -94,7 +71,7 @@ class MusicCog(commands.Cog):
             return
         logger.error("Command failed: %s", type(cause).__name__)
         send = interaction.followup.send if interaction.response.is_done() else interaction.response.send_message
-        await send("Nie udało się wykonać komendy. Sprawdź uprawnienia.", ephemeral=True)
+        await send("Command failed. Check your permissions and try again.", ephemeral=True)
 
     def queue_for(self, guild_id: int) -> GuildQueue:
         queue = self.queues.for_guild(guild_id)
@@ -135,7 +112,7 @@ class MusicCog(commands.Cog):
         me = interaction.guild.me
         permissions = channel.permissions_for(me)
         if not (permissions.view_channel and permissions.connect and permissions.speak):
-            await interaction.followup.send("DJ Sona potrzebuje uprawnień do wyświetlania kanału, łączenia i mówienia.", ephemeral=True)
+            await interaction.followup.send("DJ Sona needs View Channel, Connect and Speak permissions.", ephemeral=True)
             return None
         try:
             voice = await self.player(interaction.guild).connect(channel)
@@ -144,10 +121,10 @@ class MusicCog(commands.Cog):
             return None
         except Exception:
             logger.exception("Voice connection failed for guild %s", interaction.guild.id)
-            await interaction.followup.send("Nie udało się połączyć z kanałem głosowym.", ephemeral=True)
+            await interaction.followup.send("Could not connect to the voice channel.", ephemeral=True)
             return None
         if me.voice and (me.voice.mute or me.voice.self_mute or me.voice.suppress):
-            await interaction.followup.send("Odblokuj mikrofon DJ Sony lub zaproś ją na scenę.", ephemeral=True)
+            await interaction.followup.send("Unmute DJ Sona or invite her to speak on stage.", ephemeral=True)
             return None
         return voice
 
@@ -179,20 +156,9 @@ class MusicCog(commands.Cog):
         channel = guild.get_channel_or_thread(queue.text_channel_id or 0)
         if not channel or not hasattr(channel, "send"):
             return
-        embed = discord.Embed(
-            title="DJ Sona • Teraz gram",
-            description=f"[{discord.utils.escape_markdown(track.title)}]({track.url})",
-            color=discord.Color.green(),
-            timestamp=datetime.now(timezone.utc),
-        )
-        if track.thumbnail:
-            embed.set_thumbnail(url=track.thumbnail)
-        embed.add_field(name="Requested by", value=track.requester_mention)
-        embed.add_field(name="Duration", value=track.duration_label)
-        embed.add_field(name="Source", value=track.platform)
-        embed.add_field(name="Volume", value=f"{round(queue.volume * 100)}%")
+        panel = PlayerControls(self, self.player(guild))
         try:
-            await channel.send(embed=embed, view=PlayerControls(self, guild.id))
+            panel.attach(await channel.send(embed=panel.render(), view=panel))
         except discord.HTTPException:
             logger.debug("Could not send now-playing message for guild %s", guild.id)
 
@@ -224,12 +190,35 @@ class MusicCog(commands.Cog):
         if await self._require_current_voice(interaction):
             await self._defer(interaction)
             await self.player(interaction.guild).disconnect()
-            await interaction.followup.send("Rozłączono.")
+            await interaction.followup.send("Disconnected.")
 
     @app_commands.command(name="play", description="Play a YouTube, SoundCloud, or Spotify link or search")
-    @app_commands.describe(url="Track, playlist, album link, or search terms")
+    @app_commands.describe(url="Type a song for Spotify suggestions, use spotify:artist title, or paste a link")
     async def play(self, interaction: discord.Interaction, url: str) -> None:
         await self._play_query(interaction, url)
+
+    @play.autocomplete("url")
+    async def play_suggestions(self, interaction: discord.Interaction, current: str):
+        user_id = interaction.user.id
+        marker = object()
+        self.pending_searches[user_id] = marker
+        try:
+            query = current.strip()
+            if query.lower().startswith(("spotify:", "sp:")):
+                query = query.split(":", 1)[1].strip()
+            if not 3 <= len(query) <= 160 or ":" in query or "/" in query:
+                return []
+            await asyncio.sleep(0.3)
+            if self.pending_searches.get(user_id) is not marker:
+                return []
+            matches = await asyncio.wait_for(self.resolver.spotify_search(query), 1.8)
+            return [app_commands.Choice(name=f"Spotify • {track.title}"[:100], value=track.url)
+                    for track in matches]
+        except TimeoutError:
+            return []
+        finally:
+            if self.pending_searches.get(user_id) is marker:
+                del self.pending_searches[user_id]
 
     async def _play_query(self, interaction: discord.Interaction, url: str) -> None:
         if not await self._guard(interaction):
@@ -239,7 +228,7 @@ class MusicCog(commands.Cog):
         version = player.generation
         async with player.requests:
             if version != player.generation:
-                await interaction.followup.send("Anulowano.")
+                await interaction.followup.send("Cancelled.")
                 return
             voice = await self._connect(interaction)
             if not voice:
@@ -249,21 +238,25 @@ class MusicCog(commands.Cog):
                 infos = await asyncio.wait_for(self.resolver.resolve(url, playlist=playlist), timeout=60)
             except Exception as error:
                 logger.warning("Lookup failed: %s", type(error).__name__)
-                await interaction.followup.send("Nie udało się wczytać muzyki. Sprawdź link lub wpisz tytuł.", ephemeral=True)
+                await interaction.followup.send("Could not load music. Check the link or enter a song title.", ephemeral=True)
                 return
             if version != player.generation or not voice.is_connected():
-                await interaction.followup.send("Anulowano.")
+                await interaction.followup.send("Cancelled.")
                 return
             if not infos:
-                await interaction.followup.send("Brak wyników.")
+                await interaction.followup.send("No results found.")
                 return
             if player.queue.volume == 0:
-                await interaction.followup.send("Głośność wynosi 0%. Ustaw np. /volume 50.", ephemeral=True)
+                await interaction.followup.send("Volume is at 0%. Use /volume 50 to turn it up.", ephemeral=True)
                 return
             player.queue.text_channel_id = interaction.channel_id
             player.queue.tracks.extend(self._track(info, interaction.user) for info in infos)
             player.start()
-            await interaction.followup.send(f"Dodano do kolejki DJ Sony • {len(infos)} • **{infos[0].title[:120]}**")
+            title = discord.utils.escape_markdown(infos[0].title[:120])
+            message = f"Queued **{title}**" + (f" and {len(infos) - 1} more." if len(infos) > 1 else ".")
+            if url.strip().lower().startswith(("spotify:", "sp:")) and not infos[0].platform.startswith("Spotify"):
+                message = f"Spotify returned no matches or is unavailable. Using {infos[0].platform}. {message}"
+            await interaction.followup.send(message)
 
     @app_commands.command(name="pause", description="Pause playback")
     async def pause(self, interaction: discord.Interaction) -> None:
@@ -273,6 +266,7 @@ class MusicCog(commands.Cog):
         if voice and voice.is_playing():
             voice.pause()
             await interaction.response.send_message("Paused.")
+            await self.refresh_panels(interaction.guild.id)
         elif voice:
             await interaction.response.send_message("Nothing is playing.", ephemeral=True)
 
@@ -284,6 +278,7 @@ class MusicCog(commands.Cog):
         if voice and voice.is_paused():
             voice.resume()
             await interaction.response.send_message("Resumed.")
+            await self.refresh_panels(interaction.guild.id)
         elif voice:
             await interaction.response.send_message("Playback is not paused.", ephemeral=True)
 
@@ -293,7 +288,7 @@ class MusicCog(commands.Cog):
             return
         if await self._require_current_voice(interaction):
             self.player(interaction.guild).stop()
-            await interaction.response.send_message("Zatrzymano i wyczyszczono kolejkę.")
+            await interaction.response.send_message("Playback stopped and queue cleared.")
 
     @app_commands.command(name="skip", description="Skip the current track")
     async def skip(self, interaction: discord.Interaction) -> None:
@@ -324,12 +319,11 @@ class MusicCog(commands.Cog):
     async def volume(self, interaction: discord.Interaction, volume: app_commands.Range[int, 0, 100]) -> None:
         if not await self._guard(interaction):
             return
-        queue = self.queue_for(interaction.guild.id)
-        queue.volume = volume / 100
-        self.database.set_setting(interaction.guild.id, "default_volume", volume)
-        if queue.current and queue.current.source:
-            queue.current.source.volume = queue.volume
-        await interaction.response.send_message(f"Volume set to {volume}%.")
+        if interaction.guild.voice_client and not await self._require_current_voice(interaction):
+            return
+        self.set_volume(interaction.guild.id, volume)
+        await interaction.response.send_message(f"Volume set to {volume}%.", ephemeral=True)
+        await self.refresh_panels(interaction.guild.id)
 
     @app_commands.command(name="testaudio", description="Send a diagnostic tone through the music voice path")
     async def testaudio(self, interaction: discord.Interaction) -> None:
@@ -341,23 +335,23 @@ class MusicCog(commands.Cog):
             return
         player = self.player(interaction.guild)
         if player.task or player.queue.tracks:
-            await interaction.followup.send("Najpierw zatrzymaj muzykę.", ephemeral=True)
+            await interaction.followup.send("Stop playback before testing audio.", ephemeral=True)
             return
         player.queue.text_channel_id = interaction.channel_id
-        player.queue.tracks.append(self._track(TrackInfo("", "Test DJ Sona", "", 4, None, "Test"), interaction.user))
+        player.queue.tracks.append(self._track(TrackInfo("", "DJ Sona Audio Test", "", 4, None, "Test"), interaction.user))
         player.start()
         task = player.task
         if not task:
-            await interaction.followup.send("Połączenie głosowe zostało przerwane.", ephemeral=True)
+            await interaction.followup.send("Voice connection lost.", ephemeral=True)
             return
-        await interaction.followup.send("Testuję dźwięk przez 4 sekundy.", ephemeral=True)
+        await interaction.followup.send("Playing a four-second test tone.", ephemeral=True)
         try:
             report = await asyncio.shield(task)
         except asyncio.CancelledError:
             if not task.cancelled():
                 raise
-            report = "Test przerwany."
-        await interaction.followup.send(report or "Test zakończony.", ephemeral=True)
+            report = "Audio test cancelled."
+        await interaction.followup.send(report or "Audio test complete.", ephemeral=True)
 
     @app_commands.command(name="nowplaying", description="Show the current track")
     async def nowplaying(self, interaction: discord.Interaction) -> None:
@@ -370,14 +364,14 @@ class MusicCog(commands.Cog):
         if not queue.current:
             await interaction.response.send_message("Nothing is playing.", ephemeral=True)
             return
-        track = queue.current
-        embed = discord.Embed(title="DJ Sona • Teraz gram", description=f"[{track.title}]({track.url})", color=discord.Color.green())
-        embed.add_field(name="Duration", value=track.duration_label)
-        embed.add_field(name="Requested by", value=track.requester_mention)
-        embed.add_field(name="Source", value=track.platform)
-        if track.thumbnail:
-            embed.set_thumbnail(url=track.thumbnail)
-        await interaction.response.send_message(embed=embed, view=PlayerControls(self, interaction.guild.id))
+        voice = interaction.guild.voice_client
+        if queue.current.platform == "Test" or not voice or not (voice.is_playing() or voice.is_paused()):
+            await interaction.response.send_message("The music player is not ready yet.", ephemeral=True)
+            return
+        panel = PlayerControls(self, self.player(interaction.guild))
+        response = await interaction.response.send_message(embed=panel.render(), view=panel)
+        message_id = response.message_id or (await interaction.original_response()).id
+        panel.attach(interaction.channel.get_partial_message(message_id))
 
     @app_commands.command(name="np", description="Alias for nowplaying")
     async def np(self, interaction: discord.Interaction) -> None:
@@ -403,6 +397,7 @@ class MusicCog(commands.Cog):
             return
         self.queue_for(interaction.guild.id).loop_mode = mode.value
         await interaction.response.send_message(f"Repeat mode: **{mode.name}**.")
+        await self.refresh_panels(interaction.guild.id)
 
     @app_commands.command(name="autoplay", description="Toggle related-track autoplay")
     async def autoplay(self, interaction: discord.Interaction, enabled: bool) -> None:
@@ -518,7 +513,7 @@ class MusicCog(commands.Cog):
             lines = [f"`{index}.` [{item.title}]({item.url}) · {item.platform}" for index, item in enumerate(infos, 1)]
             await interaction.followup.send("\n".join(lines) + "\nUse `/play` with the result URL or title.", ephemeral=True)
         except Exception as error:
-            await interaction.followup.send("Wyszukiwanie nie powiodło się.", ephemeral=True)
+            await interaction.followup.send("Search failed. Please try again.", ephemeral=True)
 
     @app_commands.command(name="setmusicchannel", description="Restrict music commands to a text channel")
     @app_commands.checks.has_permissions(manage_guild=True)
@@ -571,12 +566,16 @@ class MusicCog(commands.Cog):
     @app_commands.command(name="help", description="Show available music commands")
     async def help(self, interaction: discord.Interaction) -> None:
         groups = {
-            "Playback": "/play, /search, /pause, /resume, /skip, /stop, /leave",
+            "Playback": "/join, /play, /search, /np, /nowplaying, /pause, /resume, /skip, /stop, /leave",
             "Queue": "/queue, /clear, /shuffle, /remove, /move, /swap, /loop, /autoplay",
-            "Personal": "/favorite, /favorites, /playfav, /history, /wrapped",
+            "Personal": "/favorite, /favorites, /playfav, /history, /stats, /wrapped, /invite",
             "Settings": "/volume, /filter, /247, /setmusicchannel, /musicchanneloff, /testaudio",
         }
-        embed = discord.Embed(title="DJ Sona • Komendy", color=discord.Color.blurple())
+        embed = discord.Embed(
+            title="DJ Sona • Commands", color=discord.Color.blurple(),
+            description="Type a title in /play for Spotify suggestions, or paste a Spotify link. "
+                        "Audio comes from YouTube or SoundCloud.",
+        )
         for title, commands_text in groups.items():
             embed.add_field(name=title, value=commands_text, inline=False)
         await interaction.response.send_message(embed=embed, ephemeral=True)

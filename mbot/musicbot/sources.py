@@ -12,6 +12,7 @@ import shlex
 import shutil
 import tempfile
 import threading
+import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ import discord
 import yt_dlp
 from imageio_ffmpeg import get_ffmpeg_exe
 from spotipy import Spotify
+from spotipy.cache_handler import MemoryCacheHandler
 from spotipy.oauth2 import SpotifyClientCredentials
 
 from .config import Settings
@@ -83,13 +85,15 @@ class SourceResolver:
     def __init__(self, settings: Settings):
         self.settings = settings
         self.spotify: Spotify | None = None
+        self.spotify_retry_at = 0.0
         if settings.spotify_client_id and settings.spotify_client_secret:
             try:
                 auth = SpotifyClientCredentials(
                     client_id=settings.spotify_client_id,
                     client_secret=settings.spotify_client_secret,
+                    cache_handler=MemoryCacheHandler(),
                 )
-                self.spotify = Spotify(auth_manager=auth)
+                self.spotify = Spotify(auth_manager=auth, requests_timeout=5, retries=0, status_retries=0)
             except Exception:
                 logger.exception("Spotify API initialization failed")
         self.cookie_path = self._materialize_cookie_data(settings.cookies_data)
@@ -162,20 +166,56 @@ class SourceResolver:
             with yt_dlp.YoutubeDL(options) as downloader:
                 return downloader.extract_info(query, download=not options["skip_download"]) or {}
 
+    async def spotify_search(self, text: str) -> list[TrackInfo]:
+        if not self.spotify or not text.strip() or time.monotonic() < self.spotify_retry_at:
+            return []
+        try:
+            result = await asyncio.to_thread(
+                self.spotify.search, q=text.strip(), limit=5, type="track", market="PL"
+            )
+        except Exception as exc:
+            status = getattr(exc, "http_status", None)
+            self.spotify_retry_at = time.monotonic() + (300 if status in (401, 403, 429) else 15)
+            logger.warning("Spotify search unavailable (status=%s)", status)
+            return []
+        tracks = []
+        for item in result.get("tracks", {}).get("items", []):
+            if not item or not item.get("id") or not item.get("name"):
+                continue
+            artists = ", ".join(a["name"] for a in item.get("artists", []) if a.get("name"))
+            title = f"{artists} - {item['name']}".strip(" -")
+            images = (item.get("album") or {}).get("images") or []
+            tracks.append(TrackInfo(
+                query=f"ytsearch1:{title}", title=title,
+                url=f"https://open.spotify.com/track/{item['id']}",
+                duration=(item.get("duration_ms") or 0) // 1000 or None,
+                thumbnail=images[0].get("url") if images else None,
+                platform="Spotify → YouTube", fallback_search=title,
+            ))
+        return tracks
+
     async def resolve(self, raw_query: str, *, playlist: bool = False, limit: int = 50) -> list[TrackInfo]:
         query = raw_query.strip().strip("<>")
         if not query:
-            raise ValueError("Podaj tytuł lub link.")
+            raise ValueError("Enter a song title or link.")
         if "://" in query:
             parsed = urlparse(query)
             host = parsed.hostname or ""
             allowed = ("youtube.com", "youtu.be", "soundcloud.com", "spotify.com", "spotify.link", "spotify.app.link")
             if parsed.scheme not in ("http", "https") or not any(host == h or host.endswith("." + h) for h in allowed):
-                raise ValueError("Obsługuję YouTube, SoundCloud i Spotify.")
+                raise ValueError("Supported sources are YouTube, SoundCloud and Spotify.")
+        if query.lower().startswith(("spotify:", "sp:")) and not _spotify_entity(query)[0]:
+            query = query.split(":", 1)[1].strip()
+            if not query:
+                return []
+            matches = await self.spotify_search(query)
+            if matches:
+                return matches[:1]
+            # Continue through the normal search path during a Spotify outage.
         spotify_tracks = await self._resolve_spotify(query)
         if spotify_tracks is not None:
             return [
-                TrackInfo(query=item[1], title=item[0], url=item[1], duration=None,
+                TrackInfo(query=item[1], title=item[0], url=item[2], duration=None,
                           thumbnail=None, platform="Spotify → YouTube", fallback_search=item[0])
                 for item in spotify_tracks[:limit]
             ]
@@ -222,7 +262,7 @@ class SourceResolver:
             platform=platform,
         )
 
-    async def _resolve_spotify(self, query: str) -> list[tuple[str, str]] | None:
+    async def _resolve_spotify(self, query: str) -> list[tuple[str, str, str]] | None:
         entity_type, entity_id = _spotify_entity(query)
         if not entity_type and urlparse(query).hostname in {"spotify.link", "spotify.app.link"}:
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
@@ -232,14 +272,15 @@ class SourceResolver:
         if not entity_type or not entity_id:
             return None
         if entity_type == "track":
-            if self.spotify:
+            track_url = f"https://open.spotify.com/track/{entity_id}"
+            if self.spotify and time.monotonic() >= self.spotify_retry_at:
                 try:
                     track = await asyncio.to_thread(self.spotify.track, entity_id)
                     artists = " ".join(item["name"] for item in track.get("artists", []))
                     name = track.get("name") or entity_id
-                    return [(f"{artists} - {name}".strip(" -"), f"ytsearch1:{artists} {name}".strip())]
+                    return [(f"{artists} - {name}".strip(" -"), f"ytsearch1:{artists} {name}".strip(), track_url)]
                 except Exception:
-                    logger.exception("Spotify track API failed; using public metadata")
+                    logger.info("Using public Spotify track metadata")
             async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10)) as session:
                 async with session.get(
                     "https://open.spotify.com/oembed",
@@ -251,7 +292,7 @@ class SourceResolver:
             artist = (metadata.get("author_name") or "").strip()
             if not title:
                 raise ValueError("Spotify did not return track metadata")
-            return [(f"{artist} - {title}".strip(" -"), f"ytsearch1:{artist} {title}".strip())]
+            return [(f"{artist} - {title}".strip(" -"), f"ytsearch1:{artist} {title}".strip(), track_url)]
         if not self.spotify:
             raise ValueError("Spotify playlists and albums require SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET")
         if entity_type == "playlist":
@@ -264,11 +305,12 @@ class SourceResolver:
             items = await asyncio.to_thread(self.spotify.album_tracks, entity_id, limit=50)
         tracks = []
         for item in items.get("items", []):
-            track = item.get("track") or item
+            track = item.get("track") or item.get("item") or item
             artists = " ".join(artist["name"] for artist in track.get("artists", []))
             if track.get("name"):
                 title = f"{artists} - {track['name']}".strip(" -")
-                tracks.append((title, f"ytsearch1:{title}"))
+                if track.get("id"):
+                    tracks.append((title, f"ytsearch1:{title}", f"https://open.spotify.com/track/{track['id']}"))
         if not tracks:
             raise ValueError(f"{collection_name} is empty or unavailable")
         return tracks
@@ -297,7 +339,7 @@ class SourceResolver:
                     raise
                 info = results[0]
                 track.query, track.title, track.url = info.query, info.title, info.url
-                track.platform = "SoundCloud (zapasowe źródło)"
+                track.platform = "SoundCloud (fallback)"
                 track.duration, track.thumbnail = info.duration, info.thumbnail
                 track.fallback_search = None
                 return await asyncio.to_thread(
@@ -330,12 +372,12 @@ class SourceResolver:
                 data = self._run_extract(data.get("webpage_url") or track.query, live_options)
                 url = data.get("url", "")
                 if not url.startswith(("https://", "http://")):
-                    raise ValueError("Brak strumienia live.")
+                    raise ValueError("Live stream unavailable.")
             else:
                 downloads = data.get("requested_downloads") or [data]
                 path = Path(downloads[0].get("filepath") or "")
                 if not path.is_file() or not path.stat().st_size:
-                    raise ValueError("Nie pobrano nagrania.")
+                    raise ValueError("No audio file downloaded.")
                 url = str(path)
             stream = self._open_music(track, data, url, executable, audio_filter, volume)
             stream.directory = directory
@@ -375,9 +417,9 @@ class SourceResolver:
                 if not stream.first or audioop.max(stream.first, 2):
                     break
             if not stream.first:
-                raise RuntimeError("Brak ramek audio.")
+                raise RuntimeError("No audio frames received.")
             if not data.get("is_live") and not audioop.max(stream.first, 2):
-                raise RuntimeError("Nagranie zawiera wyłącznie ciszę na początku.")
+                raise RuntimeError("The first 30 seconds of this recording are silent.")
             return stream
         except BaseException:
             stream.cleanup()
@@ -413,5 +455,5 @@ class AudioStream(discord.PCMVolumeTransformer):
             if self.frames == 50:
                 logger.info("PCM frames=50 peak=%s volume=%.2f", self.peak, self.volume)
         elif not self.frames or getattr(self.original, "_current_error", None):
-            raise RuntimeError("FFmpeg nie odczytał strumienia audio.")
+            raise RuntimeError("FFmpeg could not read the audio stream.")
         return frame

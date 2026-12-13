@@ -1,36 +1,37 @@
-﻿# DJ Sona
+# DJ Sona
 
-Bot nadaje muzykę na kanale głosowym Discorda jako DJ Sona. Nie korzysta z mikrofonu komputera. Każdy serwer ma własną kolejkę.
+DJ Sona sends audio to Discord voice channels. Each server has its own queue, volume and playback settings.
 
-## Pierwsze odtworzenie
+## Playing music
 
-1. Nadaj botowi uprawnienia do wyświetlania kanału, łączenia, mówienia, wysyłania wiadomości i osadzania linków.
-2. Dołącz do zwykłego kanału głosowego i wpisz `/testaudio`. Przez cztery sekundy powinien być słyszalny ton.
-3. Uruchom `/play url:Beethoven Moonlight Sonata` lub podaj link. Prefiks `sc:` wyszukuje na SoundCloud. Spotify dostarcza metadane do wyszukiwania na YouTube. Albumy i playlisty Spotify wymagają konfiguracji API. Limit wynosi 50 utworów na żądanie.
-4. Użyj przycisków lub `/pause`, `/resume`, `/skip`, `/stop` i `/leave`. Pełną listę pokazuje `/help`. Po 3 minutach bezczynności bot opuszcza kanał, chyba że włączono `/247`.
+1. Give the bot View Channel, Connect, Speak, Send Messages and Embed Links permissions.
+2. Join a voice channel and run `/testaudio` to hear a four-second tone.
+3. Type a title in `/play` to see Spotify suggestions. Pick a suggestion, paste a link, or submit the text directly for a YouTube search. Use `spotify:Alan Walker Faded` to search Spotify first or `sc:Alan Walker Faded` for SoundCloud.
+4. Use `/np` to open the player. **Previous** returns to the last track and puts the current one next in the queue. **Loop** cycles through track, queue and off. **Volume** accepts 0–100. The two speaker buttons change volume by ten percentage points.
+5. Use `/help` for commands. The bot disconnects after three idle minutes unless `/247` is enabled.
 
-Po teście bot podaje liczbę ramek, szczyt sygnału, liczbę wysłanych pakietów UDP, błędy i stan DAVE. Wysłanie pakietu przez host nie gwarantuje jego odbioru.
+Spotify supplies track metadata. DJ Sona looks up matching audio on YouTube or SoundCloud, so recordings can differ. Set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET for catalog access. When search is unavailable, the bot can still read public track links through oEmbed and search by title. Albums and playlists require Spotify API access and import up to 50 tracks.
 
-Nagrania są pobierane tymczasowo przed odtwarzaniem (limit 128 MiB i 80 sekund przygotowania). Transmisje na żywo korzystają ze strumienia. Przy niedostępnym nagraniu wyszukanym po tytule lub przez Spotify bot może wybrać inną wersję z SoundCloud. Bezpośrednie linki do YouTube pozostają przypisane do wskazanego nagrania.
+Recordings are downloaded temporarily before playback, with a 128 MiB limit and an 80-second preparation timeout. Live audio is streamed. Direct YouTube links stay tied to the requested recording.
 
 ## Windows
 
-Z katalogu głównego projektu, po uzupełnieniu BOT_TOKEN w mbot/.env według .env.example, uruchom jedną instancję.
+Set BOT_TOKEN in mbot/.env using .env.example as a template. Run one instance from the repository root.
 
 ```powershell
 .\.venv\Scripts\python.exe -m pip install -r mbot\requirements.txt
 .\.venv\Scripts\python.exe mbot\run.py
 ```
 
-FFmpeg jest wyszukiwany kolejno przez FFMPEG_PATH, PATH i pakiet imageio-ffmpeg. Discord otrzymuje dźwięk PCM 48 kHz stereo po zakodowaniu do Opus przez discord.py. Bot wymaga dostępu do sieci, w tym UDP do serwerów głosowych. Jeśli słychać ton, a muzyki nie, sprawdź głośność przez `/volume` i dostępność nagrania na hoście.
+FFmpeg is resolved from FFMPEG_PATH, PATH or imageio-ffmpeg. The sender encodes stereo 48 kHz PCM as Opus. The diagnostic reports audio frames, peak amplitude, UDP writes and errors, and DAVE readiness. A successful write confirms transmission from the host only.
 
 ## Hosting
 
-Railway używa katalogu mbot, Dockerfile i polecenia `python run.py`. Ustaw BOT_TOKEN w usłudze i MUSIC_DB_PATH na trwałym woluminie. Docker Compose używa mbot/.env oraz mbot/data. Lokalnie domyślna baza to mbot/music_stats.db. Nie uruchamiaj dwóch kopii bota na jednym tokenie.
+On Railway use mbot as the service root with Dockerfile and `python run.py`. Set BOT_TOKEN and point MUSIC_DB_PATH at a persistent volume. The local database defaults to mbot/music_stats.db. Avoid running two instances on the same token.
 
-Domyślnie bot korzysta z publicznych źródeł. Opcjonalne ustawienia cookies wymagają YTDL_USE_COOKIES=1. Nie publikuj plików .env, cookies.txt ani logów.
+Public sources are used by default. Optional cookie settings require YTDL_USE_COOKIES=1. Keep .env, cookies.txt and logs private.
 
-## Testy offline
+## Offline tests
 
 ```powershell
 Set-Location mbot
