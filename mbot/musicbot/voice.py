@@ -7,7 +7,9 @@ import logging
 from dataclasses import replace
 
 import discord
-from discord.voice_state import VoiceConnectionState
+from discord.voice_state import ConnectionFlowState, VoiceConnectionState
+
+from .audio import SonaGateway, OpusSender
 
 from .models import GuildQueue, Track
 
@@ -19,6 +21,17 @@ class VoiceTransport(VoiceConnectionState):
 
     sent = 0
     dropped = 0
+
+    async def _connect_websocket(self, resume):
+        ws = await SonaGateway.from_connection_state(
+            self, resume=resume, hook=self.hook, seq_ack=getattr(self.ws, "seq_ack", -1)
+        )
+        self.state = ConnectionFlowState.websocket_connected
+        return ws
+
+    @property
+    def can_encrypt(self):
+        return bool(self.dave_protocol_version and self.dave_session and self.dave_session.can_encrypt)
 
     def send_packet(self, packet: bytes) -> None:
         try:
@@ -32,6 +45,11 @@ class VoiceTransport(VoiceConnectionState):
 class SonaVoice(discord.VoiceClient):
     def create_connection_state(self):
         return VoiceTransport(self)
+
+    def play(self, source, *, after=None):
+        if not self.is_connected() or self._player is not None:
+            raise discord.ClientException("Voice client unavailable")
+        self._player = OpusSender(self, source, after)
 
     async def wait_for_audio(self):
         state = self._connection
