@@ -58,10 +58,16 @@ class HelpView(discord.ui.View):
         
         embed.add_field(
             name="/profile",
-            value="View comprehensive player profile with stats\n`/profile` or `/profile user:@someone`",
+            value="Browse ranks, mastery and recent games. Filter by queue or load up to 80 games.\n`/profile` or `/profile user:@someone`",
             inline=False
         )
         
+        embed.add_field(
+            name="/card",
+            value="Share a PNG with ranks, recent form and top mastery for one visible verified account.\n`/card` or `/card user:@someone`",
+            inline=False
+        )
+
         embed.add_field(
             name="/accounts",
             value="Manage visibility of your linked accounts\n`/accounts`",
@@ -160,7 +166,7 @@ class HelpView(discord.ui.View):
         
         embed.add_field(
             name="/stats",
-            value="View your recent match statistics with performance graphs\n`/stats` or `/stats user:@someone`",
+            value="Check form, KDA, kill participation and top champions by queue. Charts are in /profile → Graphs.\n`/stats games:20 queue:SoloQ`",
             inline=False
         )
         
@@ -172,7 +178,7 @@ class HelpView(discord.ui.View):
         
         embed.add_field(
             name="/compare",
-            value="Compare champion mastery between two players\n`/compare user1:@player1 user2:@player2`",
+            value="Compare recent performance in SoloQ, Flex or both ranked queues.\n`/compare user1:@player1 user2:@player2 queue:Flex`",
             inline=False
         )
         
@@ -184,7 +190,7 @@ class HelpView(discord.ui.View):
         
         embed.add_field(
             name="/ranktop",
-            value="View TOP20 ranked players on this server\n`/ranktop` or `/ranktop region:euw user:@someone`",
+            value="Browse the ranking and use My position to see your place privately.\n`/ranktop` or `/ranktop region:euw user:@someone`",
             inline=False
         )
         

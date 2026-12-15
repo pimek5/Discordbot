@@ -8,19 +8,18 @@ from discord import app_commands
 from discord.ext import commands
 from typing import Optional
 import asyncio
-import matplotlib
-matplotlib.use('Agg')  # Non-GUI backend
-import matplotlib.pyplot as plt
-import matplotlib.dates as mdates
-import io
 import logging
 
 from database import get_db
 from riot_api import RiotAPI, CHAMPION_ID_TO_NAME
 from emoji_dict import get_champion_emoji, get_mastery_emoji
-from objective_icons import get_objective_icon, get_item_icon
+from objective_icons import get_objective_icon
 
 logger = logging.getLogger('stats_commands')
+
+QUEUE_IDS = {"all": None, "soloq": 420, "flex": 440, "aram": 450}
+QUEUE_LABELS = {"all": "All queues", "soloq": "SoloQ", "flex": "Flex", "aram": "ARAM", "ranked": "All Ranked"}
+
 
 def find_champion_id(champion_name: str) -> Optional[tuple]:
     """Find champion by name (case insensitive, partial match)"""
@@ -95,35 +94,16 @@ class StatsCommands(commands.Cog):
                 lines.append(f"{label} {idx+1}: {key} ({val})")
         return "\n".join(lines)
 
-    async def _collect_player_snapshot(self, account: dict, games: int, queue_filter: str) -> Optional[dict]:
+    async def _collect_player_snapshot(self, account: dict, games: int, queue_filter: str, *, include_rank: bool = True) -> Optional[dict]:
         """Fetch recent games and aggregate performance metrics for one player."""
         puuid = account['puuid']
         region = account['region']
         tag = f"{account['riot_id_game_name']}#{account['riot_id_tagline']}"
 
-        match_ids = await self.riot_api.get_match_history(puuid, region, count=max(games * 2, games + 2))
+        queue_id = QUEUE_IDS.get(queue_filter)
+        count = min(100, games * 2) if queue_filter == "ranked" else games
+        match_ids = await self.riot_api.get_match_history(puuid, region, count=count, queue=queue_id)
         if not match_ids:
-            return None
-
-        filtered_matches = []
-        for mid in match_ids:
-            details = await self.riot_api.get_match_details(mid, region)
-            if not details or 'info' not in details:
-                continue
-            queue_id = details['info'].get('queueId', 0)
-            if queue_filter == 'ranked' and queue_id not in (420, 440):
-                continue
-            if queue_filter == 'soloq' and queue_id != 420:
-                continue
-            if queue_filter == 'aram' and queue_id != 450:
-                continue
-            if queue_filter == 'arena' and queue_id not in (1700, 1710):
-                continue
-            filtered_matches.append(details)
-            if len(filtered_matches) >= games:
-                break
-
-        if not filtered_matches:
             return None
 
         stats_list = []
@@ -132,8 +112,15 @@ class StatsCommands(commands.Cog):
         champs: dict = {}
         streak = []
 
-        for match in filtered_matches:
-            info = match['info']
+        for mid in match_ids:
+            if len(stats_list) >= games:
+                break
+            match = await self.riot_api.get_match_details(mid, region)
+            info = (match or {}).get("info") or {}
+            if queue_id is not None and info.get("queueId") != queue_id:
+                continue
+            if queue_filter == "ranked" and info.get("queueId") not in (420, 440):
+                continue
             participant = None
             for p in info.get('participants', []):
                 if p.get('puuid') == puuid:
@@ -161,7 +148,7 @@ class StatsCommands(commands.Cog):
                 'kp': kp,
                 'duration_min': duration_minutes,
                 'champion_id': participant.get('championId'),
-                'role': participant.get('teamPosition', 'UTILITY') or 'UTILITY'
+                'role': participant.get('teamPosition') or 'UNKNOWN'
             })
 
             # Track recents (based on filtered order, likely newest-first)
@@ -177,7 +164,7 @@ class StatsCommands(commands.Cog):
                 roles[role]['wins'] += 1
 
             cid = stats_list[-1]['champion_id']
-            cname = CHAMPION_ID_TO_NAME.get(cid, f"Champ {cid}")
+            cname = cname_recent or f"Champ {cid}"
             if cname not in champs:
                 champs[cname] = {'games': 0, 'wins': 0}
             champs[cname]['games'] += 1
@@ -186,6 +173,8 @@ class StatsCommands(commands.Cog):
 
             streak.append('W' if stats_list[-1]['win'] else 'L')
 
+        if not stats_list:
+            return None
         total_games = len(stats_list)
         wins = sum(1 for s in stats_list if s['win'])
         losses = total_games - wins
@@ -201,7 +190,9 @@ class StatsCommands(commands.Cog):
         avg_cs_per_min = sum(s['cs'] / s['duration_min'] for s in stats_list) / total_games
         avg_kp = sum(s['kp'] for s in stats_list) / total_games if total_games else 0
 
-        ranked_entries = await self.riot_api.get_ranked_stats_by_puuid(puuid, region) or []
+        ranked_entries = []
+        if include_rank:
+            ranked_entries = await self.riot_api.get_ranked_stats_by_puuid(puuid, region) or []
 
         return {
             'tag': tag,
@@ -229,302 +220,64 @@ class StatsCommands(commands.Cog):
     @app_commands.command(name="stats", description="View your recent match statistics and performance")
     @app_commands.describe(
         user="The user to check (defaults to yourself)",
-        games="Number of games to analyze (5-100, default: 60)"
+        games="Number of games to analyze (5-100, default: 60)",
+        queue="Limit the report to a queue (default: all)"
     )
-    async def stats(self, interaction: discord.Interaction, user: Optional[discord.Member] = None, games: int = 60):
-        """Show recent match statistics with performance graphs"""
+    @app_commands.choices(queue=[
+        app_commands.Choice(name=QUEUE_LABELS[key], value=key) for key in QUEUE_IDS
+    ])
+    async def stats(self, interaction: discord.Interaction, user: Optional[discord.Member] = None,
+                    games: app_commands.Range[int, 5, 100] = 60, queue: str = "all"):
+        """Show recent form and performance for a verified account."""
         await interaction.response.defer()
-        
-        # Keep interaction alive
-        async def keep_alive():
-            messages = ["⏳ Fetching match data...", "📊 Analyzing performance...", "🎮 Generating statistics..."]
-            for i, msg in enumerate(messages):
-                if i > 0:
-                    await asyncio.sleep(2)
-                try:
-                    await interaction.edit_original_response(content=msg)
-                except:
-                    break
-        
-        keep_alive_task = asyncio.create_task(keep_alive())
-        
+        target = user or interaction.user
         try:
-            # Validate games parameter
-            if games < 5 or games > 100:
-                keep_alive_task.cancel()
-                # Remove loading message before error
-                try:
-                    await interaction.delete_original_response()
-                except Exception:
-                    pass
-                await interaction.followup.send("❌ Games must be between 5 and 100!", ephemeral=True)
-                return
-            
-            target = user or interaction.user
             db = get_db()
-            
-            # Get user
             db_user = db.get_user_by_discord_id(target.id)
-            if not db_user:
-                keep_alive_task.cancel()
-                try:
-                    await interaction.delete_original_response()
-                except Exception:
-                    pass
+            accounts = db.get_user_accounts(db_user["id"]) if db_user else []
+            account = self._pick_primary_account(accounts)
+            if not account:
                 await interaction.followup.send(
-                    f"❌ {target.mention} has not linked a Riot account!",
-                    ephemeral=True
+                    f"❌ {target.mention} needs a verified account. Use /link and /verifyacc.", ephemeral=True
                 )
                 return
-            
-            # Get user's primary account
-            accounts = db.get_user_accounts(db_user['id'])
-            primary_account = None
-            for acc in accounts:
-                if acc.get('verified'):
-                    if acc.get('primary_account'):
-                        primary_account = acc
-                        break
-                    elif not primary_account:
-                        primary_account = acc
-            
-            if not primary_account:
-                keep_alive_task.cancel()
-                try:
-                    await interaction.delete_original_response()
-                except Exception:
-                    pass
-                await interaction.followup.send(
-                    f"❌ {target.mention} has no verified League account!",
-                    ephemeral=True
-                )
-                return
-            
-            puuid = primary_account['puuid']
-            region = primary_account['region']
-            summoner_name = f"{primary_account['riot_id_game_name']}#{primary_account['riot_id_tagline']}"
-            
-            # Fetch match history
-            match_ids = await self.riot_api.get_match_history(puuid, region, count=games)
-            
-            if not match_ids:
-                keep_alive_task.cancel()
-                try:
-                    await interaction.delete_original_response()
-                except Exception:
-                    pass
-                await interaction.followup.send(
-                    f"❌ No recent matches found for {summoner_name}!",
-                    ephemeral=True
-                )
-                return
-            
-            # Fetch match details with progress updates
-            matches_data = []
-            
-            for idx, match_id in enumerate(match_ids):
-                match_details = await self.riot_api.get_match_details(match_id, region)
-                if match_details:
-                    matches_data.append(match_details)
-            
-            keep_alive_task.cancel()
-            # Remove loading message before final embed
-            try:
-                await interaction.delete_original_response()
-            except Exception:
-                pass
-            
-            if not matches_data:
-                await interaction.followup.send("❌ Failed to fetch match details!", ephemeral=True)
-                return
-            
-            # Process match data
-            stats_list = []
-            for match in matches_data:
-                # Find player's stats in the match
-                participant = None
-                for p in match['info']['participants']:
-                    if p['puuid'] == puuid:
-                        participant = p
-                        break
-                
-                if participant:
-                    stats_list.append({
-                        'champion_id': participant['championId'],
-                        'champion_name': participant['championName'],
-                        'kills': participant['kills'],
-                        'deaths': participant['deaths'],
-                        'assists': participant['assists'],
-                        'win': participant['win'],
-                        'damage': participant['totalDamageDealtToChampions'],
-                        'gold': participant['goldEarned'],
-                        'cs': participant['totalMinionsKilled'] + participant.get('neutralMinionsKilled', 0),
-                        'vision_score': participant['visionScore'],
-                        'game_duration': match['info']['gameDuration'],
-                        'game_mode': match['info']['gameMode']
-                    })
-            
-            if not stats_list:
-                await interaction.followup.send("❌ No player data found in matches!", ephemeral=True)
-                return
-            
-            # Calculate aggregated stats
-            total_games = len(stats_list)
-            wins = sum(1 for s in stats_list if s['win'])
-            losses = total_games - wins
-            winrate = (wins / total_games * 100) if total_games > 0 else 0
-            
-            avg_kills = sum(s['kills'] for s in stats_list) / total_games
-            avg_deaths = sum(s['deaths'] for s in stats_list) / total_games
-            avg_assists = sum(s['assists'] for s in stats_list) / total_games
-            avg_kda = (avg_kills + avg_assists) / avg_deaths if avg_deaths > 0 else 0
-            
-            avg_damage = sum(s['damage'] for s in stats_list) / total_games
-            avg_cs = sum(s['cs'] for s in stats_list) / total_games
-            avg_vision = sum(s['vision_score'] for s in stats_list) / total_games
-            
-            # Create performance chart
-            import matplotlib.pyplot as plt
-            import matplotlib.dates as mdates
-            import io
-            
-            fig, ((ax1, ax2), (ax3, ax4)) = plt.subplots(2, 2, figsize=(14, 10), facecolor='#2C2F33')
-            
-            game_numbers = list(range(1, total_games + 1))
-            
-            # KDA Chart
-            ax1.set_facecolor('#23272A')
-            kdas = [(s['kills'] + s['assists']) / max(s['deaths'], 1) for s in stats_list]
-            colors = ['#00FF00' if s['win'] else '#FF0000' for s in stats_list]
-            ax1.bar(game_numbers, kdas, color=colors, alpha=0.7)
-            ax1.axhline(y=avg_kda, color='#1F8EFA', linestyle='--', linewidth=2, label=f'Avg: {avg_kda:.2f}')
-            ax1.set_title('KDA per Game', fontsize=12, color='white', fontweight='bold')
-            ax1.set_xlabel('Game #', fontsize=10, color='#99AAB5')
-            ax1.set_ylabel('KDA', fontsize=10, color='#99AAB5')
-            ax1.tick_params(colors='#99AAB5')
-            ax1.legend(loc='upper right', facecolor='#2C2F33', edgecolor='#99AAB5', labelcolor='white')
-            ax1.grid(True, alpha=0.2, color='#99AAB5')
-            
-            # Damage Chart
-            ax2.set_facecolor('#23272A')
-            damages = [s['damage'] for s in stats_list]
-            ax2.plot(game_numbers, damages, color='#FF6B35', marker='o', linewidth=2, markersize=6)
-            ax2.axhline(y=avg_damage, color='#1F8EFA', linestyle='--', linewidth=2, label=f'Avg: {avg_damage:,.0f}')
-            ax2.set_title('Damage to Champions', fontsize=12, color='white', fontweight='bold')
-            ax2.set_xlabel('Game #', fontsize=10, color='#99AAB5')
-            ax2.set_ylabel('Damage', fontsize=10, color='#99AAB5')
-            ax2.tick_params(colors='#99AAB5')
-            ax2.legend(loc='upper right', facecolor='#2C2F33', edgecolor='#99AAB5', labelcolor='white')
-            ax2.grid(True, alpha=0.2, color='#99AAB5')
-            ax2.yaxis.set_major_formatter(plt.FuncFormatter(lambda x, p: f'{int(x/1000)}K' if x >= 1000 else f'{int(x)}'))
-            
-            # CS Chart
-            ax3.set_facecolor('#23272A')
-            cs_scores = [s['cs'] for s in stats_list]
-            ax3.plot(game_numbers, cs_scores, color='#FFD700', marker='s', linewidth=2, markersize=6)
-            ax3.axhline(y=avg_cs, color='#1F8EFA', linestyle='--', linewidth=2, label=f'Avg: {avg_cs:.0f}')
-            ax3.set_title('CS per Game', fontsize=12, color='white', fontweight='bold')
-            ax3.set_xlabel('Game #', fontsize=10, color='#99AAB5')
-            ax3.set_ylabel('CS', fontsize=10, color='#99AAB5')
-            ax3.tick_params(colors='#99AAB5')
-            ax3.legend(loc='upper right', facecolor='#2C2F33', edgecolor='#99AAB5', labelcolor='white')
-            ax3.grid(True, alpha=0.2, color='#99AAB5')
-            
-            # Win/Loss streak
-            ax4.set_facecolor('#23272A')
-            wl_values = [1 if s['win'] else -1 for s in stats_list]
-            colors4 = ['#00FF00' if v > 0 else '#FF0000' for v in wl_values]
-            ax4.bar(game_numbers, wl_values, color=colors4, alpha=0.7)
-            ax4.set_title('Win/Loss History', fontsize=12, color='white', fontweight='bold')
-            ax4.set_xlabel('Game #', fontsize=10, color='#99AAB5')
-            ax4.set_ylabel('Result', fontsize=10, color='#99AAB5')
-            ax4.set_yticks([1, -1])
-            ax4.set_yticklabels(['WIN', 'LOSS'])
-            ax4.tick_params(colors='#99AAB5')
-            ax4.grid(True, alpha=0.2, color='#99AAB5', axis='x')
-            
-            # Style all spines
-            for ax in [ax1, ax2, ax3, ax4]:
-                for spine in ax.spines.values():
-                    spine.set_edgecolor('#99AAB5')
-                    spine.set_linewidth(0.5)
-            
-            plt.tight_layout()
-            
-            # Save to buffer
-            buf = io.BytesIO()
-            plt.savefig(buf, format='png', dpi=150, bbox_inches='tight', facecolor='#2C2F33')
-            buf.seek(0)
-            plt.close()
-            
-            # Create embed
-            embed = discord.Embed(
-                title=f"📊 Recent Match Statistics",
-                description=f"**{summoner_name}** • Last {total_games} games",
-                color=0x00FF00 if winrate >= 50 else 0xFF0000
-            )
-            
-            # Add kills icon as thumbnail
-            kills_icon = get_objective_icon('kills')
-            embed.set_thumbnail(url=kills_icon)
-            
-            embed.add_field(
-                name="🎮 Win Rate",
-                value=f"**{wins}**W **{losses}**L\n**{winrate:.1f}%**",
-                inline=True
-            )
-            
-            embed.add_field(
-                name="⚔️ Average KDA",
-                value=f"**{avg_kills:.1f}** / **{avg_deaths:.1f}** / **{avg_assists:.1f}**\n**{avg_kda:.2f}** KDA",
-                inline=True
-            )
-            
-            embed.add_field(
-                name="📈 Performance",
-                value=f"💥 {avg_damage:,.0f} dmg\n🌾 {avg_cs:.0f} CS\n👁️ {avg_vision:.0f} vision",
-                inline=True
-            )
-            
-            # Most played champions
-            from collections import Counter
-            champ_counts = Counter([s['champion_name'] for s in stats_list])
-            top_champs = champ_counts.most_common(3)
-            champs_text = " • ".join([f"{name} ({count})" for name, count in top_champs])
-            
-            embed.add_field(
-                name="🎭 Most Played",
-                value=champs_text,
-                inline=False
-            )
-            
-            # Graphs are now shown only in the Profile → Graphs tab
-            embed.set_footer(text=f"Requested by {interaction.user.name} • Use /profile → Graphs for charts")
 
-            message = await interaction.followup.send(embed=embed)
-            
-            # Auto-delete after 60 seconds
-            await asyncio.sleep(60)
-            try:
-                await message.delete()
-            except:
-                pass
-            
-        except Exception as e:
-            keep_alive_task.cancel()
-            logger.error(f"Error in /stats: {e}")
-            try:
-                await interaction.delete_original_response()
-            except Exception:
-                pass
-            await interaction.followup.send(
-                f"❌ Error fetching match data: {str(e)}",
-                ephemeral=True
+            snap = await self._collect_player_snapshot(account, games, queue, include_rank=False)
+            if not snap:
+                await interaction.followup.send("❌ No match data available for this queue.", ephemeral=True)
+                return
+
+            embed = discord.Embed(
+                title="📊 Recent Match Statistics",
+                description=f"**{snap['tag']}** • {QUEUE_LABELS[queue]} • {snap['games']}/{games} games analyzed",
+                color=0x2ECC71 if snap['winrate'] >= 50 else 0xE74C3C,
             )
-        finally:
-            if not keep_alive_task.done():
-                keep_alive_task.cancel()
-    
+            embed.set_thumbnail(url=get_objective_icon('kills'))
+            embed.add_field(name="🎮 Win Rate", value=(
+                f"**{snap['wins']}**W **{snap['losses']}**L\n**{snap['winrate']:.1f}%**"
+            ))
+            embed.add_field(name="⚔️ Average KDA", value=(
+                f"{snap['avg_kills']:.1f} / {snap['avg_deaths']:.1f} / {snap['avg_assists']:.1f}\n"
+                f"**{snap['avg_kda']:.2f}** KDA"
+            ))
+            embed.add_field(name="📈 Performance", value=(
+                f"{snap['avg_damage']:,.0f} dmg • {snap['avg_kp']:.0%} KP\n"
+                f"{snap['avg_cs']:.0f} CS ({snap['avg_cs_per_min']:.1f}/min) • {snap['avg_vision']:.0f} vision"
+            ))
+            form = " ".join("🟢" if result == "W" else "🔴" for result in snap["streak"])
+            embed.add_field(name="Recent form · newest first", value=form, inline=False)
+            top = sorted(snap["champs"].items(), key=lambda item: item[1]["games"], reverse=True)[:3]
+            embed.add_field(name="🎭 Most Played", inline=False, value="\n".join(
+                f"**{name}** • {data['games']} games • {data['wins']/data['games']:.0%} WR"
+                for name, data in top
+            ))
+            embed.set_footer(text=f"Requested by {interaction.user.name} • Use /profile → Graphs for charts")
+            message = await interaction.followup.send(embed=embed, wait=True)
+            await message.delete(delay=60)
+        except Exception:
+            logger.exception("Error in /stats")
+            await interaction.followup.send("❌ Could not load match statistics. Please try again later.", ephemeral=True)
+
     @app_commands.command(name="points", description="Show your TOP 10 champion masteries")
     @app_commands.describe(
         user="The user to check (defaults to yourself)"
@@ -645,7 +398,7 @@ class StatsCommands(commands.Cog):
         except:
             pass
     
-    @app_commands.command(name="compare", description="Compare two players: form, KDA, ranks, roles, and champs (SoloQ only)")
+    @app_commands.command(name="compare", description="Compare two players: form, KDA, ranks, roles, and champs (SoloQ, Flex or both)")
     @app_commands.describe(
         user1="First player",
         user2="Second player (defaults to you)",
@@ -755,7 +508,8 @@ class StatsCommands(commands.Cog):
                 f"🪪 **{snap['tag']}** `{snap['region'].upper()}`\n"
                 f"🏆 SoloQ: {solo_txt}\n"
                 f"👥 Flex: {flex_txt}\n"
-                f"🔥 Streak: {streak}\n"
+                f"🎮 {snap['games']} games • {snap['wins']}W {snap['losses']}L\n"
+                f"🔥 Newest first: {streak}\n"
                 f"🧩 Last 5: {last5}\n"
             )
 
@@ -777,12 +531,7 @@ class StatsCommands(commands.Cog):
 
         edges = "\n".join(edge_line(n, a, b) for n, a, b in categories)
 
-        queue_label_map = {
-            'soloq': 'SoloQ',
-            'flex': 'Flex',
-            'ranked': 'All Ranked',
-        }
-        queue_label = queue_label_map.get(queue_filter, 'SoloQ')
+        queue_label = QUEUE_LABELS[queue_filter]
 
         category_scores = []
         for name, a, b in categories:
@@ -809,7 +558,7 @@ class StatsCommands(commands.Cog):
 
         embed = discord.Embed(
             title=f"⚔️ Player Comparison",
-            description=f"{queue_label} • last {games} games",
+            description=f"{queue_label} • up to {games} games per player",
             color=0x1F8EFA
         )
 
@@ -841,10 +590,8 @@ class StatsCommands(commands.Cog):
         if compact:
             compact_lines = []
             for n, a, b in categories:
-                if n == "Winrate":
+                if n in ("Winrate", "KP%"):
                     compact_lines.append(f"{n}: **{a:.1f}%** vs **{b:.1f}%**")
-                elif n == "KP%":
-                    compact_lines.append(f"{n}: **{a*100:.1f}%** vs **{b*100:.1f}%**")
                 elif n == "DMG":
                     compact_lines.append(f"{n}: **{a:,.0f}** vs **{b:,.0f}**")
                 else:

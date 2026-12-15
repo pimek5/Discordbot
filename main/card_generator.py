@@ -1,488 +1,248 @@
-"""
-Dynamic Profile Card Generator for HEXRTBRXEN (Kassalytics)
-Generates high-quality PNG profile cards using Pillow (PIL)
-"""
-
-import io
-import os
-import math
-import logging
-import aiohttp
+"""Discord player cards. Rendering runs off the bot's event loop."""
+from functools import lru_cache
+from io import BytesIO
 from pathlib import Path
-from typing import Optional, List, Dict, Tuple
-from PIL import Image, ImageDraw, ImageFont, ImageFilter, ImageOps
+import random
+from zipfile import ZipFile, BadZipFile
 
-logger = logging.getLogger('card_generator')
+from matplotlib import get_data_path
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
-# Base paths
-ROOT_DIR = Path(__file__).resolve().parent.parent
-EMOJIS_DIR = ROOT_DIR / "emojis"
-CHAMPS_DIR = EMOJIS_DIR / "champions"
-RANKS_DIR = EMOJIS_DIR / "ranks"
+WIDTH, HEIGHT = 1440, 880
+INK, PANEL, EDGE = "#090e1b", "#111b2e", "#253550"
+WHITE, MUTED = "#f4f7ff", "#a2b3ce"
+WIN, LOSS = "#57ebbf", "#ff8e9e"
+TIERS = {
+    "IRON": "#d2ab9b", "BRONZE": "#ffac73", "SILVER": "#c5d6e8",
+    "GOLD": "#ffcf74", "PLATINUM": "#62e1dd", "EMERALD": "#43efab",
+    "DIAMOND": "#85b8ff", "MASTER": "#dc94ff", "GRANDMASTER": "#ff7189",
+    "CHALLENGER": "#ffda88",
+}
 
 
-def _get_font(size: int, bold: bool = False) -> ImageFont.ImageFont:
-    """Get best available TrueType font with fallback to default."""
-    font_candidates = []
-    if os.name == 'nt':  # Windows
-        if bold:
-            font_candidates.extend([
-                "C:/Windows/Fonts/segoeuib.ttf",
-                "C:/Windows/Fonts/arialbd.ttf",
-                "C:/Windows/Fonts/calibrib.ttf",
-            ])
-        else:
-            font_candidates.extend([
-                "C:/Windows/Fonts/segoeui.ttf",
-                "C:/Windows/Fonts/arial.ttf",
-                "C:/Windows/Fonts/calibri.ttf",
-            ])
-    else:  # Linux / Docker
-        if bold:
-            font_candidates.extend([
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
-                "/usr/share/fonts/truetype/freefont/FreeSansBold.ttf",
-            ])
-        else:
-            font_candidates.extend([
-                "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-                "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-                "/usr/share/fonts/truetype/freefont/FreeSans.ttf",
-            ])
-    
-    # Generic fallbacks
-    if bold:
-        font_candidates.extend(["DejaVuSans-Bold.ttf", "arialbd.ttf"])
-    else:
-        font_candidates.extend(["DejaVuSans.ttf", "arial.ttf"])
+@lru_cache(maxsize=64)
+def font(size, bold=True):
+    filename = "DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf"
+    return ImageFont.truetype(str(Path(get_data_path()) / "fonts" / "ttf" / filename), size)
 
-    for candidate in font_candidates:
-        try:
-            return ImageFont.truetype(candidate, size)
-        except Exception:
-            continue
 
+@lru_cache(maxsize=64)
+def icon(key):
     try:
-        return ImageFont.load_default(size=size)
-    except Exception:
-        return ImageFont.load_default()
-
-
-def _format_number(num: int) -> str:
-    """Format large numbers with k/M suffixes."""
-    if num >= 1_000_000:
-        return f"{num / 1_000_000:.1f}M"
-    if num >= 1_000:
-        return f"{num / 1_000:.1f}k"
-    return str(num)
-
-
-def _get_rank_color(tier: str) -> Tuple[int, int, int]:
-    """Return primary theme color for a ranked tier."""
-    tier_upper = (tier or "").upper()
-    colors = {
-        'CHALLENGER': (244, 197, 66),
-        'GRANDMASTER': (231, 76, 60),
-        'MASTER': (155, 89, 182),
-        'DIAMOND': (52, 152, 219),
-        'EMERALD': (46, 204, 113),
-        'PLATINUM': (26, 188, 156),
-        'GOLD': (241, 196, 15),
-        'SILVER': (189, 195, 199),
-        'BRONZE': (184, 115, 51),
-        'IRON': (127, 140, 141),
-        'UNRANKED': (149, 165, 166),
-    }
-    return colors.get(tier_upper, (0, 209, 255))
-
-
-def _find_champion_icon_path(champion_name: str) -> Optional[Path]:
-    """Find local PNG champion icon from emojis/champions/."""
-    if not champion_name:
+        with ZipFile(Path(__file__).with_name("card_icons.zip")) as archive:
+            data = archive.read(key.lower() + ".webp")
+        return Image.open(BytesIO(data)).convert("RGBA")
+    except (OSError, KeyError, BadZipFile):
         return None
-    
-    clean_name = champion_name.replace(" ", "").replace("'", "").replace(".", "").lower()
-    
-    # Try exact match first
-    for f in CHAMPS_DIR.glob("champ_*.png"):
-        f_clean = f.stem.replace("champ_", "").replace(" ", "").replace("'", "").replace(".", "").lower()
-        if f_clean == clean_name:
-            return f
-    
-    # Prefix match
-    for f in CHAMPS_DIR.glob("champ_*.png"):
-        f_clean = f.stem.replace("champ_", "").replace(" ", "").replace("'", "").replace(".", "").lower()
-        if f_clean.startswith(clean_name) or clean_name.startswith(f_clean):
-            return f
-
-    return None
 
 
-def _find_rank_icon_path(tier: str) -> Optional[Path]:
-    """Find local PNG rank icon from emojis/ranks/."""
-    if not tier:
-        return None
-    tier_clean = tier.strip().capitalize()
-    path = RANKS_DIR / f"rank_{tier_clean}.png"
-    if path.exists():
-        return path
-    return None
+def landscape(accent):
+    """Layer a star field, lunar halo and jagged ridgelines behind the Riot ID."""
+    rng = random.Random(37)
+    sky = Image.new("RGB", (WIDTH, 260), "#101932")
+    glow = ImageOps.colorize(Image.radial_gradient("L"), accent, "#101932")
+    sky.paste(glow.resize((1320, 920)), (466, -300))
+    draw = ImageDraw.Draw(sky)
+    for _ in range(160):
+        x, y = rng.randrange(WIDTH), rng.randrange(200)
+        r = rng.choice([0, 0, 1])
+        draw.ellipse((x-r, y-r, x+r+1, y+r+1), fill="#c8ddfa")
+    for radius in (88, 98, 148):
+        draw.ellipse((1126-radius, 150-radius, 1126+radius, 150+radius), outline="#c9dbfb")
+    draw.ellipse((1052, 76, 1200, 224), fill="#fff5dc")
+    for color, peaks in [
+        ("#354975", [(0,180),(720,148),(844,72),(955,142),(1032,99),(1130,170),(1310,48),(1440,125)]),
+        ("#213455", [(0,205),(690,173),(805,119),(964,198),(1040,165),(1130,208),(1280,104),(1332,124),(1440,70)]),
+        ("#13223c", [(0,222),(720,196),(870,155),(1070,232),(1210,180),(1314,163),(1440,108)]),
+        (INK, [(0,245),(680,219),(774,198),(1032,246),(1250,211),(1440,160)]),
+    ]:
+        ridge = peaks
+        for amplitude in (13, 9, 6, 4, 3, 2):
+            line = [ridge[0]]
+            for (x,y), (u,v) in zip(ridge, ridge[1:]):
+                line.extend([((x+u)//2, (y+v)//2+rng.randint(-amplitude, amplitude)), (u,v)])
+            ridge = line
+        draw.polygon(ridge + [(WIDTH,260),(0,260)], fill=color)
+    shade = Image.linear_gradient("L").rotate(90).resize(sky.size)
+    shade = shade.point(lambda n: max(0, min(255, (n-105)*4)))
+    return Image.composite(sky, Image.new("RGB", sky.size, INK), shade)
 
 
-async def _fetch_image_from_url(url: str) -> Optional[Image.Image]:
-    """Fetch an image from HTTP/HTTPS URL asynchronously."""
-    if not url:
-        return None
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=5)) as resp:
-                if resp.status == 200:
-                    data = await resp.read()
-                    return Image.open(io.BytesIO(data)).convert("RGBA")
-    except Exception as e:
-        logger.warning("Failed to fetch image from %s: %s", url, e)
-    return None
+def ranked_record(*queues):
+    wins = sum(q.get("wins", 0) for q in queues if q)
+    losses = sum(q.get("losses", 0) for q in queues if q)
+    total = wins + losses
+    return wins, losses, total, f"{wins / total:.1%} WR" if total else "—"
 
 
-class ProfileCardGenerator:
-    """Generates visual profile summary cards."""
+class PlayerCard:
+    def __init__(self, accent):
+        self.image = Image.new("RGB", (WIDTH, HEIGHT), INK)
+        self.image.paste(landscape(accent))
+        self.draw = ImageDraw.Draw(self.image)
+        self.accent = accent
 
-    WIDTH = 960
-    HEIGHT = 540
+    def text(self, x, y, value, size, color=WHITE, *, right=False, limit=None, bold=True):
+        value = str(value)
+        face = font(size, bold)
+        if limit:
+            while size > 16 and face.getlength(value) > limit:
+                size -= 2
+                face = font(size, bold)
+            if face.getlength(value) > limit:
+                while value and face.getlength(value + "…") > limit:
+                    value = value[:-1]
+                value += "…"
+        self.draw.text((x, y), value, font=face, fill=color, anchor="rm" if right else "lm")
 
-    @classmethod
-    async def generate_card(
-        cls,
-        summoner_name: str,
-        tagline: str,
-        region: str,
-        level: int,
-        solo_rank: Optional[Dict],
-        flex_rank: Optional[Dict],
-        top_champions: List[Dict],
-        stats_summary: Optional[Dict] = None,
-        avatar_url: Optional[str] = None,
-        background_champ: Optional[str] = None
-    ) -> io.BytesIO:
-        """
-        Build and render a complete PNG profile card.
-        Returns BytesIO stream ready to send as discord.File.
-        """
-        # Create base RGBA canvas
-        card = Image.new("RGBA", (cls.WIDTH, cls.HEIGHT), (15, 18, 26, 255))
-        draw = ImageDraw.Draw(card)
+    def box(self, bounds, fill=PANEL, outline=EDGE, radius=22):
+        self.draw.rounded_rectangle(bounds, radius=radius, fill=fill, outline=outline, width=2)
 
-        # Primary tier for theme accents
-        primary_tier = (solo_rank.get('tier') if solo_rank else None) or (flex_rank.get('tier') if flex_rank else 'UNRANKED')
-        theme_color = _get_rank_color(primary_tier)
-
-        # 1. Background gradient & subtle tech grid
-        cls._draw_background(card, draw, theme_color)
-
-        # 2. Header / Identity Block (Avatar, Name, Tag, Level, Region)
-        avatar_img = None
-        if avatar_url:
-            avatar_img = await _fetch_image_from_url(avatar_url)
-        cls._draw_identity_section(card, draw, summoner_name, tagline, region, level, avatar_img, theme_color)
-
-        # 3. Solo/Duo & Flex Ranked Section
-        cls._draw_ranked_section(card, draw, solo_rank, flex_rank, theme_color)
-
-        # 4. Top Mastery Champions
-        cls._draw_mastery_section(card, draw, top_champions)
-
-        # 5. Performance / Match Stats Summary
-        if stats_summary:
-            cls._draw_stats_section(card, draw, stats_summary, theme_color)
-
-        # 6. Card Border & Footer branding
-        cls._draw_frame_and_branding(card, draw, theme_color)
-
-        # Export to PNG buffer
-        buffer = io.BytesIO()
-        card.save(buffer, format="PNG", optimize=True)
-        buffer.seek(0)
-        return buffer
-
-    @classmethod
-    def _draw_background(cls, card: Image.Image, draw: ImageDraw.Draw, theme_color: Tuple[int, int, int]):
-        """Render multi-layer gradient background with subtle glowing accents."""
-        w, h = cls.WIDTH, cls.HEIGHT
-
-        # Base subtle vertical gradient
-        for y in range(h):
-            ratio = y / h
-            r = int(14 + 10 * (1 - ratio))
-            g = int(18 + 8 * (1 - ratio))
-            b = int(28 + 14 * (1 - ratio))
-            draw.line([(0, y), (w, y)], fill=(r, g, b, 255))
-
-        # Top-left and bottom-right glow overlays
-        glow = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        glow_draw = ImageDraw.Draw(glow)
-        
-        # Glow 1 (Top Left Accent)
-        glow_color = (*theme_color, 35)
-        glow_draw.ellipse((-100, -100, 450, 350), fill=glow_color)
-        
-        # Glow 2 (Bottom Right Hextech Accent)
-        glow_draw.ellipse((w - 350, h - 250, w + 100, h + 100), fill=(0, 209, 255, 25))
-
-        glow = glow.filter(ImageFilter.GaussianBlur(radius=60))
-        card.alpha_composite(glow)
-
-    @classmethod
-    def _draw_identity_section(
-        cls,
-        card: Image.Image,
-        draw: ImageDraw.Draw,
-        summoner_name: str,
-        tagline: str,
-        region: str,
-        level: int,
-        avatar_img: Optional[Image.Image],
-        theme_color: Tuple[int, int, int]
-    ):
-        """Draw player avatar with circular border, name, tag, level and region pill."""
-        ax, ay, size = 40, 40, 100
-
-        # Avatar rendering
-        if avatar_img:
-            avatar_resized = avatar_img.resize((size, size), Image.Resampling.LANCZOS).convert("RGBA")
-            mask = Image.new("L", (size, size), 0)
-            mask_draw = ImageDraw.Draw(mask)
-            mask_draw.ellipse((0, 0, size, size), fill=255)
-            
-            output_avatar = ImageOps.fit(avatar_resized, (size, size), centering=(0.5, 0.5))
-            card.paste(output_avatar, (ax, ay), mask=mask)
-        else:
-            # Fallback circle placeholder
-            draw.ellipse((ax, ay, ax + size, ay + size), fill=(30, 36, 52, 255))
-            draw.text((ax + 32, ay + 32), "🎮", font=_get_font(36))
-
-        # Avatar border (gold/tier themed)
-        draw.ellipse((ax - 3, ay - 3, ax + size + 3, ay + size + 3), outline=(*theme_color, 220), width=3)
-
-        # Level badge at bottom of avatar
-        level_text = f"Lv. {level}"
-        lvl_font = _get_font(13, bold=True)
-        bbox = lvl_font.getbbox(level_text)
-        bw = (bbox[2] - bbox[0]) + 16
-        bx = ax + (size - bw) // 2
-        by = ay + size - 10
-        draw.rounded_rectangle((bx, by, bx + bw, by + 20), radius=6, fill=(18, 22, 34, 255), outline=(*theme_color, 180), width=1)
-        draw.text((bx + 8, by + 3), level_text, fill=(255, 255, 255), font=lvl_font)
-
-        # Name and Tagline
-        tx = ax + size + 24
-        name_font = _get_font(32, bold=True)
-        tag_font = _get_font(20, bold=False)
-        
-        # Clamp name length if too long
-        display_name = summoner_name[:16] + "..." if len(summoner_name) > 16 else summoner_name
-        draw.text((tx, ay + 10), display_name, fill=(255, 255, 255), font=name_font)
-        
-        name_bbox = name_font.getbbox(display_name)
-        name_w = name_bbox[2] - name_bbox[0]
-        
-        if tagline:
-            draw.text((tx + name_w + 10, ay + 20), f"#{tagline}", fill=(140, 155, 180), font=tag_font)
-
-        # Region Pill Badge
-        region_font = _get_font(13, bold=True)
-        reg_text = (region or "GLOBAL").upper()
-        reg_bbox = region_font.getbbox(reg_text)
-        rw = (reg_bbox[2] - reg_bbox[0]) + 16
-        rx = tx
-        ry = ay + 56
-        draw.rounded_rectangle((rx, ry, rx + rw, ry + 22), radius=5, fill=(*theme_color, 45), outline=(*theme_color, 160), width=1)
-        draw.text((rx + 8, ry + 4), reg_text, fill=(230, 240, 255), font=region_font)
-
-        # Platform / System Subtitle
-        sub_font = _get_font(13)
-        draw.text((rx + rw + 12, ry + 4), "Verified Summoner • Season 2026", fill=(120, 135, 160), font=sub_font)
-
-    @classmethod
-    def _draw_ranked_section(
-        cls,
-        card: Image.Image,
-        draw: ImageDraw.Draw,
-        solo_rank: Optional[Dict],
-        flex_rank: Optional[Dict],
-        theme_color: Tuple[int, int, int]
-    ):
-        """Draw Ranked Solo/Duo and Flex cards with winrate bars and badges."""
-        rx, ry, rw, rh = 40, 175, 420, 165
-        
-        # Glassmorphic container
-        draw.rounded_rectangle((rx, ry, rx + rw, ry + rh), radius=12, fill=(22, 27, 40, 220), outline=(50, 60, 85, 200), width=1)
-        
-        # Header line inside container
-        sec_font = _get_font(14, bold=True)
-        draw.text((rx + 16, ry + 12), "RANKED SOLO / DUO", fill=(160, 180, 210), font=sec_font)
-
-        if solo_rank:
-            tier = solo_rank.get('tier', 'UNRANKED').title()
-            rank = solo_rank.get('rank', '')
-            lp = solo_rank.get('leaguePoints', 0)
-            wins = solo_rank.get('wins', 0)
-            losses = solo_rank.get('losses', 0)
-            total = wins + losses
-            wr = (wins / total * 100) if total > 0 else 0
-
-            # Rank Icon
-            icon_path = _find_rank_icon_path(tier)
-            if icon_path:
-                try:
-                    r_img = Image.open(icon_path).convert("RGBA").resize((70, 70), Image.Resampling.LANCZOS)
-                    card.paste(r_img, (rx + 16, ry + 40), mask=r_img)
-                except Exception:
-                    pass
-
-            # Rank Title & LP
-            rank_title_font = _get_font(22, bold=True)
-            lp_font = _get_font(16, bold=False)
-            tier_display = f"{tier} {rank}".strip()
-            draw.text((rx + 98, ry + 44), tier_display, fill=(*theme_color, 255), font=rank_title_font)
-            draw.text((rx + 98, ry + 72), f"{lp} LP", fill=(210, 225, 245), font=lp_font)
-
-            # Winrate bar & stats
-            wr_font = _get_font(13, bold=True)
-            wr_text = f"{wins}W {losses}L ({wr:.1f}% WR)"
-            draw.text((rx + 16, ry + 118), wr_text, fill=(170, 190, 215), font=wr_font)
-
-            # Progress Bar
-            bar_x, bar_y, bar_w, bar_h = rx + 16, ry + 140, rw - 32, 10
-            draw.rounded_rectangle((bar_x, bar_y, bar_x + bar_w, bar_y + bar_h), radius=4, fill=(35, 42, 60, 255))
-            fill_w = max(4, int(bar_w * (wr / 100.0)))
-            draw.rounded_rectangle((bar_x, bar_y, bar_x + fill_w, bar_y + bar_h), radius=4, fill=(46, 204, 113, 255))
-        else:
-            draw.text((rx + 20, ry + 65), "Unranked", fill=(140, 150, 170), font=_get_font(24, bold=True))
-            draw.text((rx + 20, ry + 105), "No ranked solo games recorded this season.", fill=(100, 115, 140), font=_get_font(13))
-
-        # Flex Rank mini badge in bottom/side
-        if flex_rank:
-            ftier = flex_rank.get('tier', 'UNRANKED').title()
-            frank = flex_rank.get('rank', '')
-            flp = flex_rank.get('leaguePoints', 0)
-            flex_text = f"Flex: {ftier} {frank} • {flp} LP".strip()
-            draw.text((rx + rw - 180, ry + 12), flex_text, fill=(120, 140, 170), font=_get_font(12))
-
-    @classmethod
-    def _draw_mastery_section(cls, card: Image.Image, draw: ImageDraw.Draw, top_champions: List[Dict]):
-        """Draw Top 3 Champions Mastery cards on the right side."""
-        mx, my, mw, mh = 500, 40, 420, 300
-        
-        # Container
-        draw.rounded_rectangle((mx, my, mx + mw, my + mh), radius=12, fill=(22, 27, 40, 220), outline=(50, 60, 85, 200), width=1)
-        
-        # Title
-        sec_font = _get_font(14, bold=True)
-        draw.text((mx + 16, my + 14), "TOP CHAMPIONS MASTERY", fill=(160, 180, 210), font=sec_font)
-
-        if not top_champions:
-            draw.text((mx + 20, my + 100), "No champion mastery data found.", fill=(120, 135, 160), font=_get_font(14))
+    def portrait(self, x, y, size, image, fallback, circle=False):
+        radius = size//2 if circle else 12
+        self.box((x,y,x+size,y+size), "#20304c", self.accent if circle else EDGE, radius)
+        if image is None:
+            self.text(x+size//4, y+size//2, fallback[:1].upper(), size//2, self.accent)
             return
+        side = size-8 if circle else size-2
+        mask = Image.new("L", (side*3, side*3))
+        ImageDraw.Draw(mask).rounded_rectangle((0,0,side*3-1,side*3-1), radius*3, fill=255)
+        crop = ImageOps.fit(image.convert("RGB"), (side,side), method=Image.Resampling.LANCZOS)
+        offset = (size-side)//2
+        self.image.paste(crop, (x+offset,y+offset), mask.resize(crop.size, Image.Resampling.LANCZOS))
 
-        item_y = my + 44
-        item_h = 76
-        
-        for i, champ in enumerate(top_champions[:3]):
-            cy = item_y + i * (item_h + 6)
-            
-            # Row background highlight
-            draw.rounded_rectangle((mx + 12, cy, mx + mw - 12, cy + item_h), radius=8, fill=(30, 37, 54, 180))
+    def header(self, account, avatar, solo, flex):
+        name = account["riot_id_game_name"]
+        self.portrait(52, 48, 154, avatar, name, circle=True)
+        self.text(238, 65, "HEXRTBRXEN   /   LEAGUE OF LEGENDS", 18, self.accent)
+        self.text(234, 123, name, 56, limit=628)
+        tag = account["riot_id_tagline"]
+        region = account["region"].upper()
+        level = account.get("summoner_level") or "—"
+        self.box((64, 181, 194, 221), INK, self.accent, 18)
+        self.draw.text((129, 201), f"LVL {level}", font=font(19), fill=WHITE, anchor="mm")
+        self.text(238, 176, f"#{tag}    /    {region}", 23, MUTED, limit=580)
+        _, _, total, wr = ranked_record(solo, flex)
+        if total:
+            self.text(238, 216, f"{total:,} ranked games   ·   {wr}   ·   Solo + Flex", 20, WHITE, limit=595)
 
-            champ_name = champ.get('name', f"Champion {champ.get('champion_id', '')}")
-            level = champ.get('level', 1)
-            points = champ.get('score', 0)
+    def rank(self, x, label, rank, available):
+        self.box((x,260,x+664,488))
+        tier = (rank or {}).get("tier", "")
+        accent = TIERS.get(tier, MUTED)
+        emblem = icon("rank_" + tier) if tier else None
+        if emblem:
+            badge = ImageOps.contain(emblem, (182,182), Image.Resampling.LANCZOS)
+            self.image.paste(badge, (x+111-badge.width//2,374-badge.height//2), badge)
+        else:
+            for r in (62,49,22):
+                self.draw.regular_polygon((x+111,374,r), 4, rotation=45, outline=accent, width=3)
+        self.text(x+222, 302, label, 19, accent)
+        if not tier:
+            self.text(x+222, 365, "No rank data" if available else "Unavailable", 34)
+            return
+        division = "" if tier in ("MASTER","GRANDMASTER","CHALLENGER") else " " + rank.get("rank","")
+        self.text(x+220, 351, tier.title()+division, 38, limit=278)
+        self.text(x+632, 353, f"{rank.get('leaguePoints',0)} LP", 24, accent, right=True, limit=122)
+        wins, losses, total, wr = ranked_record(rank)
+        self.text(x+222, 410, f"{total:,} games   ·   {wins}W / {losses}L", 20, MUTED, limit=278)
+        self.text(x+632, 410, wr, 21, right=True)
+        self.box((x+222,444,x+632,452), EDGE, None, 4)
+        if total and wins:
+            self.box((x+222,444,x+222+max(1,round(410*wins/total)),452), accent, None, 4)
 
-            # Champion Icon
-            icon_path = _find_champion_icon_path(champ_name)
-            if icon_path:
-                try:
-                    c_img = Image.open(icon_path).convert("RGBA").resize((52, 52), Image.Resampling.LANCZOS)
-                    # Round mask
-                    c_mask = Image.new("L", (52, 52), 0)
-                    ImageDraw.Draw(c_mask).rounded_rectangle((0, 0, 52, 52), radius=10, fill=255)
-                    card.paste(c_img, (mx + 22, cy + 12), mask=c_mask)
-                    draw.rounded_rectangle((mx + 22, cy + 12, mx + 74, cy + 64), radius=10, outline=(0, 209, 255, 140), width=1)
-                except Exception:
-                    pass
+    def recent(self, stats):
+        self.box((44,512,812,836))
+        self.text(80, 558, "LAST 10 GAMES", 20, self.accent)
+        if not stats:
+            self.text(80, 660, "No recent match data", 28, MUTED)
+            return
+        results = stats["results"]
+        played = len(results) - results.count(None)
+        wins = results.count(True)
+        self.text(776,558,f"{wins}W  /  {played-wins}L    ·    {wins/played:.1%} WR",22,right=True)
+        for i in range(10):
+            x = 80+i*70
+            result = results[i] if i < len(results) else None
+            color = MUTED if result is None else WIN if result else LOSS
+            self.box((x,596,x+62,648), "#1a273e" if result is None else "#163c3e" if result else "#422537", None, 10)
+            letter = "—" if result is None else "W" if result else "L"
+            self.draw.text((x+31, 622), letter, font=font(25), fill=color, anchor="mm")
+        caption = f"{played} games   /   All queues   /   Newest first"
+        if played < len(results):
+            caption += "   /   — Missing data"
+        self.text(80, 679, caption, 18, MUTED, bold=False)
+        self.draw.line((80,708,776,708), EDGE, 2)
+        for x,label,value in [(80,"KDA",stats["kda"]),(317,"CS / MIN",stats["cs"]),(553,"AVG DAMAGE",stats["damage"])]:
+            self.text(x,746,label,17,MUTED)
+            self.text(x,792,value,35,limit=210)
 
-            # Champion Name & Level Badge
-            name_f = _get_font(18, bold=True)
-            draw.text((mx + 86, cy + 16), champ_name, fill=(240, 245, 255), font=name_f)
-            
-            # Mastery Points & Level
-            pts_text = f"{points:,} pts"
-            pts_f = _get_font(13)
-            draw.text((mx + 86, cy + 42), pts_text, fill=(140, 160, 190), font=pts_f)
+    def mastery(self, champions):
+        self.box((836,512,1396,836))
+        self.text(872,558,"TOP 3 MASTERY",20,self.accent)
+        self.text(1360,558,"POINTS",17,MUTED,right=True)
+        if not champions:
+            self.text(872,660,"No mastery data",28,MUTED)
+        for i, champ in enumerate(champions[:3]):
+            y = 624 + i*74
+            name = champ["name"]
+            self.portrait(872, y-29, 58, champion_portrait(name), name)
+            self.text(948,y-12,"Wukong" if name == "MonkeyKing" else name,23,limit=232)
+            self.text(948,y+15,f"Level {champ['level']}",17,MUTED,bold=False)
+            self.text(1360,y,f"{champ['score']:,}",23,right=True,limit=170)
 
-            # Level Pill Badge
-            lvl_text = f"M{level}" if level < 10 else f"Lv.{level}"
-            lvl_f = _get_font(13, bold=True)
-            l_bbox = lvl_f.getbbox(lvl_text)
-            lw = (l_bbox[2] - l_bbox[0]) + 14
-            lx = mx + mw - 24 - lw
-            ly = cy + 24
-            draw.rounded_rectangle((lx, ly, lx + lw, ly + 24), radius=6, fill=(241, 196, 15, 40), outline=(241, 196, 15, 200), width=1)
-            draw.text((lx + 7, ly + 4), lvl_text, fill=(241, 196, 15), font=lvl_f)
 
-    @classmethod
-    def _draw_stats_section(
-        cls,
-        card: Image.Image,
-        draw: ImageDraw.Draw,
-        stats: Dict,
-        theme_color: Tuple[int, int, int]
-    ):
-        """Draw bottom performance bar with KDA, CS/min, Winrate and Games."""
-        sx, sy, sw, sh = 40, 360, 880, 125
-        
-        # Container
-        draw.rounded_rectangle((sx, sy, sx + sw, sy + sh), radius=12, fill=(22, 27, 40, 220), outline=(50, 60, 85, 200), width=1)
-        
-        # Grid of 4 key performance metrics
-        metrics = [
-            ("RECENT WINRATE", f"{stats.get('winrate', 0):.1f}%", f"{stats.get('wins', 0)}W - {stats.get('losses', 0)}L"),
-            ("AVERAGE KDA", f"{stats.get('kda', 0.0):.2f}", f"{stats.get('avg_kills', 0):.1f} / {stats.get('avg_deaths', 0):.1f} / {stats.get('avg_assists', 0):.1f}"),
-            ("CREEP SCORE", f"{stats.get('avg_cs', 0):.1f}", f"{stats.get('cs_per_min', 0.0):.1f} CS/min"),
-            ("DAMAGE SHARE", f"{stats.get('avg_damage', 0):,}", f"{stats.get('games_played', 0)} Games Sampled"),
-        ]
+def render_card(account, ranks, champions, stats, avatar_bytes=None):
+    queues = {r["queueType"]: r for r in ranks or [] if r.get("queueType")}
+    solo, flex = queues.get("RANKED_SOLO_5x5"), queues.get("RANKED_FLEX_SR")
+    accent = TIERS.get((solo or flex or {}).get("tier"), "#76deed")
+    avatar = None
+    if avatar_bytes:
+        try:
+            avatar = Image.open(BytesIO(avatar_bytes)).convert("RGB")
+        except (OSError, ValueError):
+            pass
+    card = PlayerCard(accent)
+    card.header(account, avatar, solo, flex)
+    card.rank(44,"RANKED SOLO / DUO",solo,ranks is not None)
+    card.rank(732,"RANKED FLEX",flex,ranks is not None)
+    card.recent(stats)
+    card.mastery(champions)
+    output = BytesIO()
+    card.image.save(output,"PNG",compress_level=4)
+    output.seek(0)
+    return output
 
-        col_w = sw // 4
-        for idx, (title, main_val, sub_val) in enumerate(metrics):
-            cx = sx + idx * col_w
-            
-            # Divider
-            if idx > 0:
-                draw.line([(cx, sy + 18), (cx, sy + sh - 18)], fill=(45, 54, 76, 200), width=1)
 
-            # Label
-            draw.text((cx + 20, sy + 16), title, fill=(130, 145, 175), font=_get_font(12, bold=True))
-            
-            # Value
-            val_color = (*theme_color, 255) if idx == 0 else (240, 245, 255, 255)
-            draw.text((cx + 20, sy + 40), str(main_val), fill=val_color, font=_get_font(26, bold=True))
-            
-            # Sub-caption
-            draw.text((cx + 20, sy + 82), str(sub_val), fill=(140, 155, 180), font=_get_font(13))
+def champion_portrait(name):
+    key = "".join(c for c in name.lower() if c.isalnum())
+    key = {"monkeyking": "wukong", "nunuandwillump": "nunu"}.get(key, key)
+    return icon("champ_" + key)
 
-    @classmethod
-    def _draw_frame_and_branding(cls, card: Image.Image, draw: ImageDraw.Draw, theme_color: Tuple[int, int, int]):
-        """Add sleek card border, corners, and footer branding text."""
-        w, h = cls.WIDTH, cls.HEIGHT
 
-        # Outer border
-        draw.rounded_rectangle((4, 4, w - 5, h - 5), radius=16, outline=(40, 48, 68, 255), width=2)
-        
-        # Hextech corner accents (top-left & bottom-right)
-        draw.line([(6, 24), (6, 6), (24, 6)], fill=(*theme_color, 255), width=2)
-        draw.line([(w - 25, h - 7), (w - 7, h - 7), (w - 7, h - 25)], fill=(0, 209, 255, 255), width=2)
-
-        # Bottom branding footer
-        brand_font = _get_font(11, bold=True)
-        draw.text((44, h - 26), "HEXRTBRXEN", fill=(0, 209, 255, 200), font=brand_font)
-        draw.text((125, h - 26), "• KASSALYTICS DYNAMIC PROFILE CARD", fill=(110, 125, 150), font=_get_font(11))
+def render_form(players):
+    """Five columns keep the individual results legible in a Discord embed."""
+    image = Image.new("RGB", (1100, 174 if len(players) <= 5 else 298), INK)
+    draw = ImageDraw.Draw(image)
+    draw.text((20, 26), "MATCH HISTORY", font=font(21), fill=WHITE, anchor="lm")
+    draw.text((1080, 26), "NEWEST FIRST", font=font(19), fill=MUTED, anchor="rm")
+    mask = Image.new("L", (80, 80))
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, 79, 79), 12, fill=255)
+    for i, player in enumerate(players[:10]):
+        x, y = 16 + i % 5 * 216, 52 + i // 5 * 124
+        color = WIN if player["win"] else LOSS
+        name = player.get("championName") or "?"
+        draw.rounded_rectangle((x, y, x + 204, y + 108), 15, fill=PANEL)
+        portrait = champion_portrait(name)
+        if portrait:
+            image.paste(ImageOps.fit(portrait, mask.size), (x + 12, y + 14), mask)
+        else:
+            draw.text((x + 52, y + 54), name[:3], font=font(25), fill=MUTED, anchor="mm")
+        draw.text((x + 148, y + 35), "WIN" if player["win"] else "LOSS",
+                  font=font(23), fill=color, anchor="mm")
+        line = "/".join(str(player.get(key, 0)) for key in ("kills", "deaths", "assists"))
+        draw.text((x + 148, y + 73), line, font=font(20 if len(line) < 8 else 17), fill=WHITE, anchor="mm")
+    buffer = BytesIO()
+    image.save(buffer, "PNG")
+    buffer.seek(0)
+    return buffer

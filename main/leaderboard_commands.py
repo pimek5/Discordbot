@@ -60,6 +60,15 @@ def find_champion_id(champion_name: str) -> Optional[tuple]:
     return matching[0]
 
 
+def personal_position(ranked_members: list, user_id: int, region: Optional[str]) -> str:
+    scope = region.upper() if region else "All regions"
+    for position, entry in enumerate(ranked_members, start=1):
+        if entry["member"].id == user_id:
+            page = (position - 1) // RANK_PAGE_SIZE + 1
+            return f"📍 {scope} • **#{position}** of {len(ranked_members)} • Page {page}"
+    return f"{scope} • You aren't listed. Check your region and verified ranked account in /profile."
+
+
 class RankTopView(discord.ui.View):
     def __init__(self, cog: "LeaderboardCommands", guild: discord.Guild, ranked_members: list, region: Optional[str], requested_by: str):
         super().__init__(timeout=300)
@@ -132,6 +141,12 @@ class RankTopView(discord.ui.View):
         except Exception as e:
             logger.error("❌ Refresh button failed for guild %s: %s", self.guild.id, e)
             await interaction.followup.send("❌ Refresh failed. Try again in a moment.", ephemeral=True)
+
+    @discord.ui.button(label="My position", emoji="📍")
+    async def my_position(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_message(
+            personal_position(self.ranked_members, interaction.user.id, self.region), ephemeral=True
+        )
 
     @discord.ui.button(label="Setup Account", style=discord.ButtonStyle.success, emoji="🔗")
     async def setup_account_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -239,6 +254,23 @@ class RankPersistentView(discord.ui.View):
         except Exception as e:
             logger.error("❌ Persistent refresh failed for guild %s: %s", interaction.guild.id, e)
             await interaction.followup.send("❌ Refresh failed. Try again in a moment.", ephemeral=True)
+
+    @discord.ui.button(label="My position", emoji="📍", custom_id="rank_my_position")
+    async def my_position(self, interaction: discord.Interaction, button: discord.ui.Button):
+        if not interaction.guild:
+            await interaction.response.send_message("Open the leaderboard in a server.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        try:
+            region = self.cog._get_persistent_rank_region(interaction.guild.id)
+            members, _, _ = await self.cog._get_or_refresh_persistent_rank_data(
+                interaction.guild, region=region, force_refresh=False
+            )
+            result = personal_position(members, interaction.user.id, region)
+        except Exception:
+            logger.exception("Could not load personal rank")
+            result = "Could not load your position. Please try again later."
+        await interaction.followup.send(result, ephemeral=True)
 
     @discord.ui.button(label="Setup Account", style=discord.ButtonStyle.success, emoji="🔗", custom_id="rank_setup_button")
     async def setup_account_button(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -973,7 +1005,7 @@ class LeaderboardCommands(commands.Cog):
         except:
             pass
     
-    @app_commands.command(name="ranktop", description="View TOP10 ranked players on this server") 
+    @app_commands.command(name="ranktop", description="Browse server rankings by region and check your position")
     @app_commands.describe(
         user="Show specific user's position in ranking (optional)",
         region="Filter by specific region (optional)"
