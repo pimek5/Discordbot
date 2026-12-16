@@ -26,7 +26,7 @@ class SpotifyTests(unittest.IsolatedAsyncioTestCase):
         cog.resolver = self.resolver
         cog.pending_searches = {}
         interaction = Mock()
-        choices = await cog.play_suggestions(interaction, "Faded")
+        choices = await cog.play_suggestions(interaction, "spotify:Faded")
         self.assertEqual(choices[0].value, "https://open.spotify.com/track/test123")
         self.assertEqual(choices[0].name, "Spotify • Alan Walker - Faded")
         self.assertFalse(await cog.play_suggestions(interaction, "https://youtu.be/example"))
@@ -44,10 +44,10 @@ class SpotifyTests(unittest.IsolatedAsyncioTestCase):
         error = RuntimeError()
         error.http_status = 403
         self.api.search.side_effect = error
-        data = {"entries": [{"title": "Faded", "url": "https://youtu.be/example"}]}
+        data = {"entries": [{"title": "Faded", "url": "https://youtu.be/60ItHLz5WEA"}]}
         with patch.object(self.resolver, "_run_extract", return_value=data) as extract:
             song, = await self.resolver.resolve("sp:Alan Walker Faded")
             self.assertEqual(song.platform, "YouTube")
-            self.assertEqual(extract.call_args.args[0], "ytsearch1:Alan Walker Faded")
+            self.assertEqual(extract.call_args.args[0], "ytsearch5:Alan Walker Faded")
             self.assertFalse(await self.resolver.spotify_search("Another title"))
             self.api.search.assert_called_once()

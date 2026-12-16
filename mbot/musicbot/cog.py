@@ -141,6 +141,7 @@ class MusicCog(commands.Cog):
             thumbnail=info.thumbnail,
             platform=info.platform,
             fallback_search=info.fallback_search,
+            alternatives=info.alternatives,
         )
 
     async def _send_text(self, guild: discord.Guild, content: str) -> None:
@@ -193,7 +194,7 @@ class MusicCog(commands.Cog):
             await interaction.followup.send("Disconnected.")
 
     @app_commands.command(name="play", description="Play a YouTube, SoundCloud, or Spotify link or search")
-    @app_commands.describe(url="Type a song for Spotify suggestions, use spotify:artist title, or paste a link")
+    @app_commands.describe(url="Type a song for YouTube suggestions, use spotify:artist title, or paste a link")
     async def play(self, interaction: discord.Interaction, url: str) -> None:
         await self._play_query(interaction, url)
 
@@ -204,17 +205,26 @@ class MusicCog(commands.Cog):
         self.pending_searches[user_id] = marker
         try:
             query = current.strip()
-            if query.lower().startswith(("spotify:", "sp:")):
+            spotify = query.lower().startswith(("spotify:", "sp:"))
+            if spotify or query.lower().startswith(("yt:", "youtube:")):
                 query = query.split(":", 1)[1].strip()
-            if not 3 <= len(query) <= 160 or ":" in query or "/" in query:
+            if not 3 <= len(query) <= 160 or "://" in query or query.lower().startswith(
+                ("sc:", "soundcloud:", "track:", "album:", "playlist:", "www.", "youtu.be/", "youtube.com/")
+            ):
                 return []
             await asyncio.sleep(0.3)
             if self.pending_searches.get(user_id) is not marker:
                 return []
-            matches = await asyncio.wait_for(self.resolver.spotify_search(query), 1.8)
-            return [app_commands.Choice(name=f"Spotify • {track.title}"[:100], value=track.url)
-                    for track in matches]
-        except TimeoutError:
+            async with asyncio.timeout(2.1):
+                matches = await self.resolver.spotify_search(query) if spotify else []
+                if not matches:
+                    matches = await self.resolver.youtube_search(query)
+            if self.pending_searches.get(user_id) is not marker:
+                return []
+            return [app_commands.Choice(name=f"{track.platform.split(' →')[0]} • {track.title}"[:100], value=track.url)
+                    for track in matches[:5] if len(track.url) <= 100]
+        except Exception as error:
+            logger.debug("Autocomplete unavailable: %s", type(error).__name__)
             return []
         finally:
             if self.pending_searches.get(user_id) is marker:
@@ -505,12 +515,16 @@ class MusicCog(commands.Cog):
             return
         await self._defer(interaction)
         try:
-            source_query = query if query.startswith(("sc:", "soundcloud:")) else f"ytsearch5:{query}"
+            if query.lower().startswith(("sc:", "soundcloud:")):
+                source_query = "scsearch5:" + query.split(":", 1)[1].strip()
+            else:
+                text = query.split(":", 1)[1] if query.lower().startswith(("yt:", "youtube:")) else query
+                source_query = f"ytsearch5:{text.strip()}"
             infos = await self.resolver.resolve(source_query, limit=5)
             if not infos:
                 await interaction.followup.send("No results found.", ephemeral=True)
                 return
-            lines = [f"`{index}.` [{item.title}]({item.url}) · {item.platform}" for index, item in enumerate(infos, 1)]
+            lines = [f"`{index}.` [{discord.utils.escape_markdown(item.title[:90])}]({item.url}) · {item.platform}" for index, item in enumerate(infos, 1)]
             await interaction.followup.send("\n".join(lines) + "\nUse `/play` with the result URL or title.", ephemeral=True)
         except Exception as error:
             await interaction.followup.send("Search failed. Please try again.", ephemeral=True)
@@ -573,7 +587,7 @@ class MusicCog(commands.Cog):
         }
         embed = discord.Embed(
             title="DJ Sona • Commands", color=discord.Color.blurple(),
-            description="Type a title in /play for Spotify suggestions, or paste a Spotify link. "
+            description="Type a title in /play for YouTube suggestions. Use spotify: for Spotify. "
                         "Audio comes from YouTube or SoundCloud.",
         )
         for title, commands_text in groups.items():

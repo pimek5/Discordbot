@@ -19,6 +19,7 @@ class Track:
     thumbnail: str | None = None
     platform: str = "YouTube"
     fallback_search: str | None = None
+    alternatives: tuple[str, ...] = ()
     source: Any = None
     created_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
 

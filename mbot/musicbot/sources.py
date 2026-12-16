@@ -11,16 +11,19 @@ import os
 import shlex
 import shutil
 import tempfile
+import sys
 import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
+from weakref import WeakValueDictionary
 
 import aiohttp
 import discord
 import yt_dlp
+from yt_dlp.extractor.youtube import YoutubeIE
 from imageio_ffmpeg import get_ffmpeg_exe
 from spotipy import Spotify
 from spotipy.cache_handler import MemoryCacheHandler
@@ -51,6 +54,7 @@ class TrackInfo:
     thumbnail: str | None
     platform: str
     fallback_search: str | None = None
+    alternatives: tuple[str, ...] = ()
 
 
 def _spotify_entity(value: str) -> tuple[str | None, str | None]:
@@ -78,7 +82,10 @@ class MediaLog:
             logger.warning("Media provider returned HTTP 403")
 
     def error(self, message):
-        logger.warning("Media extraction failed (HTTP 403=%s)", "403" in message)
+        reason = next((term for term in ("403", "429", "Sign in", "unavailable", "format",
+                                         "challenge", "timed out", "network", "private")
+                       if term.lower() in message.lower()), "unknown")
+        logger.warning("Media extraction failed reason=%s", reason)
 
 
 class SourceResolver:
@@ -86,6 +93,9 @@ class SourceResolver:
         self.settings = settings
         self.spotify: Spotify | None = None
         self.spotify_retry_at = 0.0
+        self.youtube_cache: dict[str, tuple[float, list[TrackInfo]]] = {}
+        self.search_slots = asyncio.Semaphore(3)
+        self.search_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         if settings.spotify_client_id and settings.spotify_client_secret:
             try:
                 auth = SpotifyClientCredentials(
@@ -137,8 +147,11 @@ class SourceResolver:
             "default_search": "ytsearch1",
             "skip_download": True,
         }
-        if shutil.which("node"):
-            options["js_runtimes"] = {"deno": {}, "node": {}}
+        deno = shutil.which("deno", path=str(Path(sys.executable).parent)) or shutil.which("deno")
+        if deno:
+            options["js_runtimes"] = {"deno": {"path": deno}}
+        elif shutil.which("node"):
+            options["js_runtimes"] = {"node": {}}
         if os.getenv("YTDL_USE_COOKIES", "").lower() not in ("1", "true"):
             return options
         cookie_value = self.settings.cookies_file
@@ -194,6 +207,40 @@ class SourceResolver:
             ))
         return tracks
 
+    async def youtube_search(self, text: str) -> list[TrackInfo]:
+        text = text.strip()
+        if not text:
+            return []
+        key = text.casefold()
+        # Autocomplete and Enter can request the same title before the first lookup finishes.
+        lock = self.search_locks.setdefault(key, asyncio.Lock())
+        async with lock, self.search_slots:
+            cached = self.youtube_cache.get(key)
+            if cached and time.monotonic() < cached[0]:
+                return cached[1]
+            options = self._base_options(flat=True, playlist=False, limit=5)
+            data = await asyncio.to_thread(self._run_extract, f"ytsearch5:{text}", options)
+            tracks = []
+            seen = set()
+            for item in data.get("entries") or []:
+                if not item or item.get("availability") in ("private", "needs_auth", "premium_only", "subscriber_only"):
+                    continue
+                if item.get("live_status") == "is_upcoming":
+                    continue
+                url = item.get("webpage_url") or item.get("url") or item.get("id") or ""
+                video_id = YoutubeIE.get_temp_id(url)
+                if not video_id:
+                    continue
+                url = f"https://www.youtube.com/watch?v={video_id}"
+                if url not in seen:
+                    tracks.append(replace(self._to_info(item, url), url=url))
+                    seen.add(url)
+            if tracks:
+                if len(self.youtube_cache) >= 64:
+                    self.youtube_cache.pop(next(iter(self.youtube_cache)))
+                self.youtube_cache[key] = (time.monotonic() + 60, tracks)
+            return tracks
+
     async def resolve(self, raw_query: str, *, playlist: bool = False, limit: int = 50) -> list[TrackInfo]:
         query = raw_query.strip().strip("<>")
         if not query:
@@ -219,21 +266,42 @@ class SourceResolver:
                           thumbnail=None, platform="Spotify → YouTube", fallback_search=item[0])
                 for item in spotify_tracks[:limit]
             ]
-        search = query if "://" not in query and ":" not in query else None
+        if re.match(r"^(?:(?:www|music|m)\.)?(?:youtube\.com|youtu\.be)/", query, re.I):
+            query = "https://" + query
         if query.lower().startswith(("sc:", "soundcloud:")):
             query = "scsearch1:" + query.split(":", 1)[1].strip()
-        elif query.lower().startswith(("yt:", "youtube:")):
-            query = "ytsearch1:" + query.split(":", 1)[1].strip()
+        elif not re.match(r"^(?:https?://|scsearch[15]:)", query, re.I):
+            prefix = re.match(r"^(yt|youtube|ytsearch1|ytsearch5):", query, re.I)
+            text = query[prefix.end():].strip() if prefix else query
+            try:
+                results = await self.youtube_search(text)
+            except yt_dlp.utils.DownloadError:
+                if prefix:
+                    raise
+                results = []
+            if prefix and prefix[1].lower() == "ytsearch5":
+                return results[:limit]
+            if results:
+                return [replace(results[0], fallback_search=None if prefix else text,
+                                alternatives=tuple(item.url for item in results[1:3]))]
+            if prefix or not text:
+                return []
+            return await self.resolve("sc:" + text, limit=1)
 
-        if not re.match(r"^(?:https?://|(?:yt|sc)search[15]:)", query, re.I):
-            query = "ytsearch1:" + query
+        # A shared video URL can include a radio mix or playlist context.
+        video_id = YoutubeIE.get_temp_id(query)
+        if video_id:
+            query = f"https://www.youtube.com/watch?v={video_id}"
+            for expires, tracks in self.youtube_cache.values():
+                if expires > time.monotonic():
+                    for item in tracks:
+                        if item.url == query:
+                            return [item]
+            playlist = False
         options = self._base_options(flat=True, playlist=playlist, limit=limit)
-        try:
-            data = await asyncio.to_thread(self._run_extract, query, options)
-        except yt_dlp.utils.DownloadError:
-            if not search:
-                raise
-            return await self.resolve("sc:" + search, limit=1)
+        if video_id:
+            options["ignore_no_formats_error"] = True
+        data = await asyncio.to_thread(self._run_extract, query, options)
         entries = data.get("entries")
         if entries is not None:
             results: list[TrackInfo] = []
@@ -243,7 +311,7 @@ class SourceResolver:
                 item_url = entry.get("webpage_url") or entry.get("url") or ""
                 if item_url and not item_url.startswith(("http://", "https://", "ytsearch", "scsearch")):
                     item_url = f"https://www.youtube.com/watch?v={item_url}"
-                results.append(replace(self._to_info(entry, item_url or query), fallback_search=search))
+                results.append(self._to_info(entry, item_url or query))
                 if len(results) >= limit:
                     break
             return results
@@ -331,6 +399,20 @@ class SourceResolver:
                     self._prepare_music, track, volume, audio_filter, executable, cancelled
                 )
             except (yt_dlp.utils.DownloadError, ValueError, RuntimeError):
+                for url in track.alternatives:
+                    if cancelled.is_set():
+                        raise
+                    candidate = replace(track, query=url, url=url, thumbnail=None, duration=None)
+                    try:
+                        stream = await asyncio.to_thread(
+                            self._prepare_music, candidate, volume, audio_filter, executable, cancelled
+                        )
+                    except (yt_dlp.utils.DownloadError, ValueError, RuntimeError):
+                        continue
+                    track.query, track.url, track.title = candidate.query, candidate.url, candidate.title
+                    track.duration, track.thumbnail = candidate.duration, candidate.thumbnail
+                    track.alternatives = ()
+                    return stream
                 if not track.fallback_search:
                     raise
                 logger.warning("Primary audio unavailable, trying SoundCloud search")
@@ -342,6 +424,7 @@ class SourceResolver:
                 track.platform = "SoundCloud (fallback)"
                 track.duration, track.thumbnail = info.duration, info.thumbnail
                 track.fallback_search = None
+                track.alternatives = ()
                 return await asyncio.to_thread(
                     self._prepare_music, track, volume, audio_filter, executable, cancelled
                 )
@@ -357,7 +440,7 @@ class SourceResolver:
 
             options = self._base_options(flat=False, playlist=False, limit=1)
             options.update(
-                check_formats=True, skip_download=False, noprogress=True,
+                check_formats="selected", skip_download=False, noprogress=True,
                 outtmpl=str(Path(directory.name) / "audio.%(ext)s"),
                 progress_hooks=[progress], max_filesize=128 * 1024**2,
                 match_filter=lambda info, **kw: "live" if info.get("is_live") else None,
